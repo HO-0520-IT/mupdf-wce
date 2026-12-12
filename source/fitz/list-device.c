@@ -21,6 +21,9 @@
 // CA 94129, USA, for further information.
 
 #include "mupdf/fitz.h"
+#ifdef FZ_JPX_TIMING
+#include "fz-timing.h"
+#endif
 
 #include <assert.h>
 #include <string.h>
@@ -1709,6 +1712,12 @@ int fz_display_list_is_empty(fz_context *ctx, const fz_display_list *list)
 void
 fz_run_display_list(fz_context *ctx, fz_display_list *list, fz_device *dev, fz_matrix top_ctm, fz_rect scissor, fz_cookie *cookie)
 {
+#ifdef FZ_JPX_TIMING
+	double dl_t0 = FZ_NOW_MS();
+	int dl_nodes = 0, dl_i;
+	unsigned dl_ms_by_cmd[32] = { 0 };
+	unsigned dl_n_by_cmd[32] = { 0 };
+#endif
 	fz_display_node *node;
 	fz_display_node *node_end;
 	fz_display_node *next_node;
@@ -1755,6 +1764,11 @@ fz_run_display_list(fz_context *ctx, fz_display_list *list, fz_device *dev, fz_m
 		}
 
 		next_node = node + size;
+#ifdef FZ_JPX_TIMING
+		double node_t0 = FZ_NOW_MS();
+		int node_cmd = (int)n.cmd < 32 ? (int)n.cmd : 0;
+		dl_nodes++;
+#endif
 
 		/* Check the cookie for aborting */
 		if (cookie)
@@ -2122,10 +2136,25 @@ visible:
 			fz_report_error(ctx);
 			fz_warn(ctx, "Ignoring error during interpretation");
 		}
+#ifdef FZ_JPX_TIMING
+		dl_ms_by_cmd[node_cmd] += (unsigned)((unsigned)(FZ_NOW_MS() - node_t0));
+		dl_n_by_cmd[node_cmd]++;
+#endif
 	}
 	fz_drop_colorspace(ctx, colorspace);
 	fz_drop_stroke_state(ctx, stroke);
 	fz_drop_path(ctx, path);
 	if (cookie)
 		cookie->progress = progress;
+#ifdef FZ_JPX_TIMING
+	if (dl_nodes > 0)
+	{
+		unsigned total = (unsigned)((unsigned)(FZ_NOW_MS() - dl_t0));
+		fz_warn(ctx, "dl replay ms=%u nodes=%d", total, dl_nodes);
+		/* biggest command classes first */
+		for (dl_i = 0; dl_i < 32; dl_i++)
+			if (dl_ms_by_cmd[dl_i] >= 20)
+				fz_warn(ctx, "dl cmd %d ms=%u n=%u", dl_i, dl_ms_by_cmd[dl_i], dl_n_by_cmd[dl_i]);
+	}
+#endif
 }

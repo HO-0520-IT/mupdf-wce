@@ -1,0 +1,19 @@
+--- a/include/mupdf/pdf/page.h
++++ b/include/mupdf/pdf/page.h
+@@ -328,6 +328,16 @@
+ 	fz_link *links;
+ 	pdf_annot *annots, **annot_tailp;
+ 	pdf_annot *widgets, **widget_tailp;
++
++	/* Cached display list of the page contents (see pdf-run.c).  Band or
++	   tile based rendering runs the same page many times; replaying a
++	   display list avoids re-parsing and re-decrypting the content stream
++	   for every run.  contents_dl_usage is 0 when there is no cache, 1 for
++	   "View", 2 for "Print" and -1 when caching is disabled for this page
++	   (e.g. the display list could not be built). */
++	fz_display_list *contents_dl;
++	int contents_dl_usage;
++	int contents_dl_building;
+ };
+ 
+ /* Keep pdf_page, pdf_annot, and pdf_link structs in sync with underlying pdf objects. */

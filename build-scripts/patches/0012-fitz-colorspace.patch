@@ -1,0 +1,169 @@
+--- a/source/fitz/colorspace.c
++++ b/source/fitz/colorspace.c
+@@ -974,6 +974,81 @@
+ 	cc->convert_via(ctx, cc, base, dst);
+ }
+ 
++/* The single-colour LUT helpers are only used by the small-device converter
++ * selection below, and the LUT itself is only compiled when
++ * FZ_CONVERT_CMYK_LUT_SMALL is set; guard them together so that builds
++ * without FZ_SMALL_DEVICE link without relying on --gc-sections. */
++/* Single-colour LUT conversion for spot colours.  The converters below are
++ * used through cc->convert_via, i.e. they receive the tint transform output
++ * (device CMYK) - see separation_via_base(). */
++#if defined(FZ_SMALL_DEVICE) && !defined(FZ_DISABLE_CMYK_LUT_SMALL)
++/* Single colour CMYK -> RGB/BGR through the embedded LUT (defined in
++ * pixmap.c).  Returns 0 when the table is not available. */
++int fz_cmyk_slut_convert_color(fz_context *ctx, const float *cmyk, float *out, int bgr);
++
++static void
++fz_separation_via_cmyk_lut_gray(fz_context *ctx, fz_color_converter *cc, const float *src, float *dst)
++{
++	float rgb[3];
++	/* 'src' already holds the tint transform output (dev CMYK): the caller,
++	 * separation_via_base(), evaluated it before calling convert_via. */
++	if (!fz_cmyk_slut_convert_color(ctx, src, rgb, 0))
++	{
++		dst[0] = 0;
++		return;
++	}
++	dst[0] = 0.3f * rgb[0] + 0.59f * rgb[1] + 0.11f * rgb[2];
++}
++
++static void
++fz_separation_via_cmyk_lut(fz_context *ctx, fz_color_converter *cc, const float *src, float *dst)
++{
++	/* 'src' already holds the tint transform output (dev CMYK); do NOT run the
++	 * tint transform again here - that read the first CMYK component as a
++	 * spot value and turned spot colours white. */
++	if (!fz_cmyk_slut_convert_color(ctx, src, dst, cc->ds->type == FZ_COLORSPACE_BGR))
++	{
++		int i;
++		for (i = 0; i < cc->dst_n; i++)
++			dst[i] = 0;
++	}
++}
++#endif /* FZ_SMALL_DEVICE && !FZ_DISABLE_CMYK_LUT_SMALL */
++
++/* DeviceN/Separation whose alternative space is device CMYK, converted into a
++ * CMYK device: the tint transform already produced CMYK values, so an ICC
++ * link is not needed.  Building that link costs seconds on ARMv4T. */
++static void
++fz_cmyk_copy_color_convert(fz_context *ctx, fz_color_converter *cc, const float *ss, float *ds)
++{
++	ds[0] = ss[0];
++	ds[1] = ss[1];
++	ds[2] = ss[2];
++	ds[3] = ss[3];
++}
++
++#ifdef FZ_JPX_TIMING
++static const char *fz_conv_kind_now = "icc";
++static unsigned fz_conv_counts[5]; /* same, copy, icc, lut, lutgray */
++
++static void fz_conv_bump_count(const char *k)
++{
++	if (!strcmp(k, "same")) fz_conv_counts[0]++;
++	else if (!strcmp(k, "copy")) fz_conv_counts[1]++;
++	else if (!strcmp(k, "lut")) fz_conv_counts[3]++;
++	else if (!strcmp(k, "lutgray")) fz_conv_counts[4]++;
++	else fz_conv_counts[2]++;
++}
++
++void fz_conv_counts_dump(fz_context *ctx)
++{
++	fz_warn(ctx, "conv summary same=%u copy=%u icc=%u lut=%u lutgray=%u",
++		fz_conv_counts[0], fz_conv_counts[1], fz_conv_counts[2],
++		fz_conv_counts[3], fz_conv_counts[4]);
++	memset(fz_conv_counts, 0, sizeof fz_conv_counts);
++}
++#endif
++
+ static void
+ fz_init_process_color_converter(fz_context *ctx, fz_color_converter *cc, fz_colorspace *ss, fz_colorspace *ds, fz_colorspace *is, fz_color_params params)
+ {
+@@ -989,6 +1064,25 @@
+ 		if (ss == ds || (!memcmp(ss->u.icc.md5, ds->u.icc.md5, 16)))
+ 		{
+ 			cc->convert = fz_lookup_fast_color_converter(ctx, ss, ds);
++#ifdef FZ_JPX_TIMING
++			fz_conv_kind_now = "same";
++#endif
++			return;
++		}
++
++		/* Device CMYK in, CMYK out: the component values are already in the
++		 * device space, so an ICC link is not needed.  Building one costs
++		 * seconds on ARMv4T (this is the DeviceCMYK -> DeviceCMYK case seen
++		 * repeatedly in the CE profile).  Different ICC profiles still go
++		 * through lcms. */
++		if (ss->type == FZ_COLORSPACE_CMYK && ds->type == FZ_COLORSPACE_CMYK &&
++			(((ss->flags & FZ_COLORSPACE_IS_DEVICE) && (ds->flags & FZ_COLORSPACE_IS_DEVICE)) ||
++			 ss == ds || !memcmp(ss->u.icc.md5, ds->u.icc.md5, 16)))
++		{
++			cc->convert = fz_lookup_fast_color_converter(ctx, ss, ds);
++#ifdef FZ_JPX_TIMING
++			fz_conv_kind_now = "copy";
++#endif
+ 			return;
+ 		}
+ 
+@@ -1027,6 +1121,9 @@
+ void
+ fz_find_color_converter(fz_context *ctx, fz_color_converter *cc, fz_colorspace *ss, fz_colorspace *ds, fz_separations *dseps, fz_colorspace *is, fz_color_params params)
+ {
++#ifdef FZ_JPX_TIMING
++	const char *fz_conv_kind = "icc";
++#endif
+ 	cc->ds = ds;
+ 	cc->dseps = NULL;
+ 	cc->dst_n = ds->n;
+@@ -1092,7 +1189,32 @@
+ 		{
+ 			cc->ss = ss->u.separation.base;
+ 			cc->ss_via = ss;
+-			fz_init_process_color_converter(ctx, cc, cc->ss, ds, is, params);
++			if (cc->ss->type == FZ_COLORSPACE_CMYK && ds->type == FZ_COLORSPACE_CMYK)
++			{
++				cc->convert = fz_cmyk_copy_color_convert;
++#ifdef FZ_JPX_TIMING
++				fz_conv_kind = "copy";
++#endif
++			}
++#if defined(FZ_SMALL_DEVICE) && !defined(FZ_DISABLE_CMYK_LUT_SMALL)
++			else if (cc->ss->type == FZ_COLORSPACE_CMYK &&
++				(ds->type == FZ_COLORSPACE_RGB || ds->type == FZ_COLORSPACE_BGR))
++			{
++				cc->convert = fz_separation_via_cmyk_lut;
++#ifdef FZ_JPX_TIMING
++				fz_conv_kind = "lut";
++#endif
++			}
++			else if (cc->ss->type == FZ_COLORSPACE_CMYK && ds->type == FZ_COLORSPACE_GRAY)
++			{
++				cc->convert = fz_separation_via_cmyk_lut_gray;
++#ifdef FZ_JPX_TIMING
++				fz_conv_kind = "lutgray";
++#endif
++			}
++#endif /* FZ_SMALL_DEVICE && !FZ_DISABLE_CMYK_LUT_SMALL */
++			else
++				fz_init_process_color_converter(ctx, cc, cc->ss, ds, is, params);
+ 			cc->convert_via = cc->convert;
+ 			cc->convert = separation_via_base;
+ 		}
+@@ -1102,6 +1224,14 @@
+ 		cc->ss = ss;
+ 		fz_init_process_color_converter(ctx, cc, ss, ds, is, params);
+ 	}
++#ifdef FZ_JPX_TIMING
++	{
++		const char *k = (strcmp(fz_conv_kind_now, "icc") ? fz_conv_kind_now : fz_conv_kind);
++		fz_conv_bump_count(k);
++		fz_warn(ctx, "conv pick %s -> %s kind=%s base=%s", ss ? ss->name : "?", ds ? ds->name : "?",
++			k, cc->ss ? cc->ss->name : "?");
++	}
++#endif
+ }
+ 
+ void

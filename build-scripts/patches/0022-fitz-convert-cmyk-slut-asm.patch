@@ -1,0 +1,581 @@
+--- a/source/fitz/pixmap.c
++++ b/source/fitz/pixmap.c
+@@ -1286,11 +1286,58 @@
+ #define FZ_SLUT_N FZ_SLUT_TABLE_N
+ #define FZ_SLUT_PLANES FZ_SLUT_TABLE_PLANES
+ #define FZ_SLUT_SIZE (FZ_SLUT_N * FZ_SLUT_N * FZ_SLUT_N * 3)
+-static unsigned char fz_slut[FZ_SLUT_PLANES * FZ_SLUT_SIZE];
++#ifdef FZ_CONVERT_ASM
++/* The ARM kernel (fitz-asm/fz_slut_arm.S) reads the two neighbouring K
++ * planes at a fixed distance of FZ_SLUT_SIZE, so klo == PLANES-1 needs a
++ * fifth plane holding a copy of the last one.  Only the kernel build pays
++ * for the extra 2187 bytes. */
++#define FZ_SLUT_ALLOC_PLANES (FZ_SLUT_PLANES + 1)
++#else
++#define FZ_SLUT_ALLOC_PLANES FZ_SLUT_PLANES
++#endif
++static unsigned char fz_slut[FZ_SLUT_ALLOC_PLANES * FZ_SLUT_SIZE];
+ static unsigned short fz_slut_pos[256];
+ static unsigned char fz_slut_kpos[256]; /* K plane index, avoids a division per pixel */
+ static int fz_slut_state;
+ 
++#ifdef FZ_CONVERT_ASM
++/* Arguments for one row of the CMYK LUT conversion.  The layout is part of
++ * the interface of the ARM kernel, which reads the fields at these exact
++ * offsets; the C reference below uses the same structure, so the two always
++ * see the same input. */
++struct fz_slut_asm_args {
++	const unsigned char *sp;	/* +0  source row, 4 or 5 bytes per pixel */
++	unsigned char *dp;		/* +4  destination row, 3 or 4 bytes per pixel */
++	int w;				/* +8  pixels in the row */
++	int bgr;			/* +12 destination channel order */
++	int alpha;			/* +16 source alpha byte kept and copied */
++	const unsigned char *tbl;	/* +20 LUT planes */
++	const unsigned short *pos;	/* +24 byte -> 16-bit node index */
++	const unsigned char *kpos;	/* +28 byte -> K plane index */
++};
++
++extern void fz_slut_row_arm(const struct fz_slut_asm_args *a);
++
++/* The kernel advances the source by 4+alpha bytes and the destination by
++ * 3+alpha bytes; the caller only uses it when that matches the pixmaps.
++ * These checks fail the CE build if the structure layout or the distance
++ * between K planes ever drifts away from what the assembly assumes. */
++typedef char fz_slut_asm_args_layout_check[
++	sizeof(struct fz_slut_asm_args) == 32
++	&& offsetof(struct fz_slut_asm_args, sp) == 0
++	&& offsetof(struct fz_slut_asm_args, dp) == 4
++	&& offsetof(struct fz_slut_asm_args, w) == 8
++	&& offsetof(struct fz_slut_asm_args, bgr) == 12
++	&& offsetof(struct fz_slut_asm_args, alpha) == 16
++	&& offsetof(struct fz_slut_asm_args, tbl) == 20
++	&& offsetof(struct fz_slut_asm_args, pos) == 24
++	&& offsetof(struct fz_slut_asm_args, kpos) == 28
++	? 1 : -1];
++typedef char fz_slut_asm_plane_check[(FZ_SLUT_SIZE == 2187) ? 1 : -1];
++
++static void fz_slut_selftest(fz_context *ctx);
++#endif /* FZ_CONVERT_ASM */
++
+ static void fz_slut_build(fz_context *ctx, fz_default_colorspaces *default_cs, fz_color_params params)
+ {
+ 	int k;
+@@ -1306,9 +1353,189 @@
+ 		fz_slut_kpos[k] = (unsigned char)(k * (FZ_SLUT_PLANES - 1) / 255);
+ 	}
+ 	memcpy(fz_slut, fz_slut_table, sizeof(fz_slut_table));
++#ifdef FZ_CONVERT_ASM
++	memcpy(fz_slut + FZ_SLUT_PLANES * FZ_SLUT_SIZE,
++		fz_slut + (FZ_SLUT_PLANES - 1) * FZ_SLUT_SIZE, FZ_SLUT_SIZE);
++	fz_slut_selftest(ctx);
++#endif
+ 	fz_slut_state = 2;
+ }
+ 
++#ifdef FZ_CONVERT_ASM
++/* Reference implementation of one row: this is the loop that
++ * fz_convert_cmyk_slut() used before the ARM kernel existed, with the table
++ * pointers and the strides made explicit.  It is the definition of the
++ * expected output; the kernel must match it bit for bit, which
++ * fz_slut_selftest() checks on the device.
++ *
++ * sstep/dstep are passed separately because the kernel derives them from
++ * `alpha`; they differ when a source alpha byte is dropped instead of
++ * copied (sstep 5, dstep 3), and that case stays on this path. */
++static void
++fz_slut_row_c(const struct fz_slut_asm_args *a, int sstep, int dstep)
++{
++	const unsigned char *sp = a->sp;
++	unsigned char *dp = a->dp;
++	int w = a->w;
++	int bgr = a->bgr;
++	int alpha = a->alpha;
++	const unsigned char *tbl = a->tbl;
++	const unsigned short *pos = a->pos;
++	const unsigned char *kpos = a->kpos;
++	const int N = FZ_SLUT_N;
++	const int S1 = N * 3, S2 = N * N * 3;
++	const int kstep = 255 / (FZ_SLUT_PLANES - 1);
++	int x;
++
++	for (x = 0; x < w; x++)
++	{
++		int c = sp[0], m = sp[1], yy = sp[2], k = sp[3];
++		int pc = pos[c], pm = pos[m], py = pos[yy];
++		int ci = pc >> 8, mi = pm >> 8, yi = py >> 8;
++		int cf = pc & 255, mf = pm & 255, yf = py & 255;
++		int klo = kpos[k];
++		int kf = k - klo * kstep;
++		int ch, rr = 0, gg = 0, bb = 0;
++		const unsigned char *b0, *b1;
++		int off;
++		int wy0 = 256 - yf, wy1 = yf;
++		int wm0 = 256 - mf, wm1 = mf;
++		int wc0 = 256 - cf, wc1 = cf;
++
++		if (ci > N-2) ci = N-2;
++		if (mi > N-2) mi = N-2;
++		if (yi > N-2) yi = N-2;
++		off = ((ci * N + mi) * N + yi) * 3;
++		b0 = tbl + klo * FZ_SLUT_SIZE + off;
++		b1 = (klo + 1 < FZ_SLUT_PLANES) ? (tbl + (klo + 1) * FZ_SLUT_SIZE + off) : b0;
++		for (ch = 0; ch < 3; ch++)
++		{
++			int v0, v1;
++			int a00 = (b0[ch] * wy0 + b0[ch+3] * wy1 + 128) >> 8;
++			int a01 = (b0[ch+S1] * wy0 + b0[ch+S1+3] * wy1 + 128) >> 8;
++			int a10 = (b0[ch+S2] * wy0 + b0[ch+S2+3] * wy1 + 128) >> 8;
++			int a11 = (b0[ch+S2+S1] * wy0 + b0[ch+S2+S1+3] * wy1 + 128) >> 8;
++			v0 = ((a00 * wm0 + a01 * wm1 + 128) >> 8);
++			v1 = ((a10 * wm0 + a11 * wm1 + 128) >> 8);
++			v0 = (v0 * wc0 + v1 * wc1 + 128) >> 8;
++			a00 = (b1[ch] * wy0 + b1[ch+3] * wy1 + 128) >> 8;
++			a01 = (b1[ch+S1] * wy0 + b1[ch+S1+3] * wy1 + 128) >> 8;
++			a10 = (b1[ch+S2] * wy0 + b1[ch+S2+3] * wy1 + 128) >> 8;
++			a11 = (b1[ch+S2+S1] * wy0 + b1[ch+S2+S1+3] * wy1 + 128) >> 8;
++			v1 = ((a00 * wm0 + a01 * wm1 + 128) >> 8);
++			{
++				int v2 = ((a10 * wm0 + a11 * wm1 + 128) >> 8);
++				v1 = (v1 * wc0 + v2 * wc1 + 128) >> 8;
++			}
++			{
++				int v = v0 + ((v1 - v0) * kf + kstep/2) / kstep;
++				if (ch == 0) rr = v; else if (ch == 1) gg = v; else bb = v;
++			}
++		}
++		if (bgr) { dp[0] = (unsigned char)bb; dp[1] = (unsigned char)gg; dp[2] = (unsigned char)rr; }
++		else { dp[0] = (unsigned char)rr; dp[1] = (unsigned char)gg; dp[2] = (unsigned char)bb; }
++		if (alpha)
++			dp[3] = sp[4];
++		sp += sstep;
++		dp += dstep;
++	}
++}
++
++/* One-off bit-exactness check of the ARM kernel against the C reference.
++ * It runs when the LUT is first built (once per process) on 4 x 4096
++ * pseudo-random pixels, covering both destination channel orders with and
++ * without the alpha byte, and logs
++ *	slut asm selftest mismatches=N maxdiff=D
++ * A non-zero count is a bug, not a tolerance issue: the two
++ * implementations are required to be identical. */
++static void
++fz_slut_selftest(fz_context *ctx)
++{
++	static unsigned char src[512 * 5];
++	static unsigned char dref[512 * 4 + 16];
++	static unsigned char dasm[512 * 4 + 16];
++	static const unsigned char edge[16][4] = {
++		{ 0, 0, 0, 0 }, { 255, 255, 255, 255 }, { 255, 255, 255, 0 },
++		{ 0, 0, 0, 254 }, { 0, 0, 0, 255 }, { 0, 0, 0, 84 },
++		{ 0, 0, 0, 85 }, { 0, 0, 0, 86 }, { 0, 0, 0, 169 },
++		{ 0, 0, 0, 170 }, { 0, 0, 0, 171 }, { 255, 0, 0, 0 },
++		{ 0, 255, 0, 0 }, { 0, 0, 255, 0 }, { 128, 128, 128, 128 },
++		{ 1, 2, 3, 4 },
++	};
++	unsigned seed = 0x5eed1234u;
++	unsigned mismatches = 0, maxdiff = 0;
++	int cfg, chunk, i;
++
++	if (!ctx)
++		return;
++	for (cfg = 0; cfg < 4; cfg++)
++	{
++		int bgr = cfg & 1;
++		int alpha = (cfg >> 1) & 1;
++		int cfg_mism = 0, cfg_max = 0;
++
++		for (chunk = 0; chunk < 8; chunk++)
++		{
++			struct fz_slut_asm_args a;
++
++			for (i = 0; i < 512; i++)
++			{
++				unsigned char *s = src + i * (4 + alpha);
++				if (chunk == 0 && i < (int)(sizeof(edge) / sizeof(edge[0])))
++				{
++					s[0] = edge[i][0]; s[1] = edge[i][1];
++					s[2] = edge[i][2]; s[3] = edge[i][3];
++				}
++				else
++				{
++					seed = seed * 1103515245u + 12345u;
++					s[0] = (unsigned char)(seed >> 16);
++					seed = seed * 1103515245u + 12345u;
++					s[1] = (unsigned char)(seed >> 16);
++					seed = seed * 1103515245u + 12345u;
++					s[2] = (unsigned char)(seed >> 16);
++					seed = seed * 1103515245u + 12345u;
++					s[3] = (unsigned char)(seed >> 16);
++				}
++				if (alpha)
++					s[4] = (unsigned char)(i * 37 + 11);
++			}
++			memset(dref, 0x5A, sizeof(dref));
++			memset(dasm, 0x5A, sizeof(dasm));
++			a.sp = src;
++			a.w = 512;
++			a.bgr = bgr;
++			a.alpha = alpha;
++			a.tbl = fz_slut;
++			a.pos = fz_slut_pos;
++			a.kpos = fz_slut_kpos;
++			a.dp = dref;
++			fz_slut_row_c(&a, 4 + alpha, 3 + alpha);
++			a.dp = dasm;
++			fz_slut_row_arm(&a);
++			for (i = 0; i < (int)sizeof(dref); i++)
++			{
++				int d = (int)dref[i] - (int)dasm[i];
++				if (d < 0)
++					d = -d;
++				if (d)
++				{
++					cfg_mism++;
++					if (d > cfg_max)
++						cfg_max = d;
++					if (d > (int)maxdiff)
++						maxdiff = d;
++				}
++			}
++		}
++		mismatches += cfg_mism;
++		fz_warn(ctx, "slut asm selftest bgr=%d alpha=%d mismatches=%d maxdiff=%d",
++			bgr, alpha, cfg_mism, cfg_max);
++	}
++	fz_warn(ctx, "slut asm selftest mismatches=%u maxdiff=%u", mismatches, maxdiff);
++}
++#endif /* FZ_CONVERT_ASM */
++
+ /* Single colour CMYK -> RGB/BGR through the embedded 9^3 table.  Used by the
+  * Separation/DeviceN converter so that spot colours do not need an ICC link
+  * (which costs seconds on ARMv4T).  Returns 0 if the table is unavailable. */
+@@ -1385,11 +1612,64 @@
+ 	int bgr = (ds == fz_device_bgr(ctx));
+ 	fz_pixmap *cvt;
+ 	int x, y;
++#ifdef FZ_JPX_TIMING
++	double loop_t0;
++#endif
+ 
+ 	fz_slut_build(ctx, default_cs, color_params);
+ 	if (fz_slut_state != 2)
+ 		return NULL;
+ 	cvt = fz_new_pixmap(ctx, ds, w, h, NULL, alpha);
++#ifdef FZ_CONVERT_ASM
++	/* Same loop as below, but with the row kernel or, when a source alpha
++	 * byte is dropped instead of copied (sstep 5, dstep 3), the reference
++	 * row function: the kernel derives both strides from alpha. */
++	{
++		struct fz_slut_asm_args args;
++		int sstep = pix->n;
++		args.w = w;
++		args.bgr = bgr;
++		args.alpha = alpha;
++		args.tbl = fz_slut;
++		args.pos = fz_slut_pos;
++		args.kpos = fz_slut_kpos;
++		if (sstep == 4 + alpha && cvt->n == 3 + alpha)
++		{
++#ifdef FZ_JPX_TIMING
++			loop_t0 = FZ_NOW_MS();
++#endif
++			for (y = 0; y < h; y++)
++			{
++				args.sp = pix->samples + (size_t)y * pix->stride;
++				args.dp = cvt->samples + (size_t)y * cvt->stride;
++				fz_slut_row_arm(&args);
++			}
++#ifdef FZ_JPX_TIMING
++			/* The row loop alone, without the pixmap allocation above:
++			 * this is the number that tells the C and asm libraries apart. */
++			fz_warn(ctx, "slut row loop %dx%d asm=1 ms=%u", w, h,
++				(unsigned)(FZ_NOW_MS() - loop_t0));
++#endif
++			return cvt;
++		}
++#ifdef FZ_JPX_TIMING
++		loop_t0 = FZ_NOW_MS();
++#endif
++		for (y = 0; y < h; y++)
++		{
++			args.sp = pix->samples + (size_t)y * pix->stride;
++			args.dp = cvt->samples + (size_t)y * cvt->stride;
++			fz_slut_row_c(&args, sstep, cvt->n);
++		}
++#ifdef FZ_JPX_TIMING
++		fz_warn(ctx, "slut row loop %dx%d asm=0 ms=%u", w, h,
++			(unsigned)(FZ_NOW_MS() - loop_t0));
++#endif
++	}
++#else
++#ifdef FZ_JPX_TIMING
++	loop_t0 = FZ_NOW_MS();
++#endif
+ 	for (y = 0; y < h; y++)
+ 	{
+ 		const unsigned char *sp = pix->samples + (size_t)y * pix->stride;
+@@ -1450,6 +1730,11 @@
+ 			dp += cvt->n;
+ 		}
+ 	}
++#ifdef FZ_JPX_TIMING
++	fz_warn(ctx, "slut row loop %dx%d asm=0 ms=%u", w, h,
++		(unsigned)(FZ_NOW_MS() - loop_t0));
++#endif
++#endif
+ 	return cvt;
+ }
+ #endif /* FZ_CONVERT_CMYK_LUT_SMALL */
+--- /dev/null
++++ b/source/fitz/fitz-asm/fz_slut_arm.S
+@@ -0,0 +1,249 @@
++/*
++ * ARMv4T (Windows CE / cegcc, soft-float) kernel for the small CMYK->BGR
++ * lookup table: one row of `w` pixels, 4 bytes CMYK in, 3 bytes BGR out
++ * (4 bytes when the alpha channel is kept).
++ *
++ *	void fz_slut_row_arm(const struct fz_slut_asm_args *a);
++ *
++ * This mirrors the reference loop in fz_slut_row_c() (source/fitz/pixmap.c)
++ * exactly, bit for bit: the same table lookups, the same rounding order
++ * (every interpolation stage adds 128 and shifts right by 8) and the same
++ * truncating division by kstep.  The only differences are the instruction
++ * schedule and two invariants that the C code also relies on:
++ *
++ *   - fz_slut_pos[k] <= (N-1)*256-1 = 2047, so the ci/mi/yi clamp to N-2 is
++ *     a no-op for every possible byte and is not repeated here.
++ *   - the table has a fifth K plane holding a copy of plane 3, so the pair
++ *     of K planes (klo, klo+1) can always be read at a fixed distance of
++ *     FZ_SLUT_SIZE = 2187 bytes; for klo == 3 the C code uses b1 == b0 and
++ *     the copy makes that identical.
++ *
++ * The struct layout is fixed by the caller (see pixmap.c):
++ *
++ *	+0  const unsigned char *sp	+4  unsigned char *dp
++ *	+8  int w			+12 int bgr
++ *	+16 int alpha			+20 const unsigned char *tbl
++ *	+24 const unsigned short *pos	+28 const unsigned char *kpos
++ *
++ * `alpha` != 0 means the source has a fifth byte and the destination a
++ * fourth one (both are kept together); the caller falls back to C when the
++ * source alpha byte is dropped instead of copied.
++ *
++ * The interpolation is evaluated two K planes at a time: both planes use
++ * the same C/M/Y weights, so lane 0 (bits 0..15) carries the value of
++ * plane klo and lane 1 (bits 16..31) the value of plane klo+1.  A byte
++ * times a weight never exceeds 255*256, so the two 16-bit products of one
++ * `mul`/`mla` cannot carry into each other, and a packed value can be
++ * multiplied by a scalar weight directly.  After each stage's `+128 >>8`
++ * the high lane lands at bits 24..31; since the next stage wants it at
++ * bits 16..23, the residue of that shift (bits 8..15) is cleared with one
++ * `bic #0xFF00`.  That is the only lane fixup needed: the last stage is
++ * followed by byte extraction, not by another multiply.
++ *
++ * Cycles are the bottleneck on ARMv4T, and the 42 interpolations of a
++ * pixel need 84 multiply instructions in the straightforward code; packing
++ * the two K planes halves that to 42 (plus 6 for the K/K-step division).
++ */
++
++	.text
++	.arch	armv4t
++	.arm
++
++	.global	fz_slut_row_arm
++	.align	2
++
++/*
++ * One output channel.  \ch is the byte offset inside a node (0=R, 1=G,
++ * 2=B), \doff the byte offset in the destination pixel.  The two 16-bit
++ * lanes are the K planes klo and klo+1 (2187 bytes apart).
++ *
++ * Live: r7 = table node base, r8 = wy1, r9 = wm1, r10 = wc1, r11 = packed
++ * lane bias, r12 = wy0.  Scratch: r0-r3.  [sp,#20] holds v0 for a moment.
++ */
++.macro	CHAN	ch, doff
++	/* a00 = (b0[y0]*wy0 + b0[y1]*wy1 + 128) >> 8, both planes packed.
++	 * The four loads are issued back to back so that the two lane packs
++	 * do not follow a load by one cycle (ARM9 load-use interlock). */
++	ldrb	r0, [r7, #(\ch)]
++	ldrb	r2, [r7, #(\ch + 2187)]
++	ldrb	r1, [r7, #(\ch + 3)]
++	ldrb	r3, [r7, #(\ch + 2190)]
++	orr	r0, r0, r2, lsl #16
++	orr	r1, r1, r3, lsl #16
++	mla	r2, r0, r12, r11
++	mla	r2, r1, r8, r2
++	mov	r2, r2, lsr #8
++	bic	r2, r2, #0xFF00		/* a00 */
++	/* a01 = the same Y interpolation one M step away */
++	ldrb	r0, [r7, #(\ch + 27)]
++	ldrb	r1, [r7, #(\ch + 2214)]
++	orr	r0, r0, r1, lsl #16
++	ldrb	r1, [r7, #(\ch + 30)]
++	ldrb	r3, [r7, #(\ch + 2217)]
++	orr	r1, r1, r3, lsl #16
++	mla	r3, r0, r12, r11
++	mla	r3, r1, r8, r3
++	mov	r3, r3, lsr #8
++	bic	r3, r3, #0xFF00		/* a01 */
++	/* v0 = (a00*wm0 + a01*wm1 + 128) >> 8 */
++	rsb	r0, r9, #256		/* wm0 */
++	mla	r1, r2, r0, r11
++	mla	r1, r3, r9, r1
++	mov	r1, r1, lsr #8
++	bic	r1, r1, #0xFF00
++	str	r1, [sp, #20]		/* v0, both planes */
++	/* a10 = one C step away (same load schedule as a00) */
++	ldrb	r0, [r7, #(\ch + 243)]
++	ldrb	r2, [r7, #(\ch + 2430)]
++	ldrb	r1, [r7, #(\ch + 246)]
++	ldrb	r3, [r7, #(\ch + 2433)]
++	orr	r0, r0, r2, lsl #16
++	orr	r1, r1, r3, lsl #16
++	mla	r2, r0, r12, r11
++	mla	r2, r1, r8, r2
++	mov	r2, r2, lsr #8
++	bic	r2, r2, #0xFF00		/* a10 */
++	/* a11 */
++	ldrb	r0, [r7, #(\ch + 270)]
++	ldrb	r1, [r7, #(\ch + 2457)]
++	orr	r0, r0, r1, lsl #16
++	ldrb	r1, [r7, #(\ch + 273)]
++	ldrb	r3, [r7, #(\ch + 2460)]
++	orr	r1, r1, r3, lsl #16
++	mla	r3, r0, r12, r11
++	mla	r3, r1, r8, r3
++	mov	r3, r3, lsr #8
++	bic	r3, r3, #0xFF00		/* a11 */
++	/* v1 = (a10*wm0 + a11*wm1 + 128) >> 8 */
++	rsb	r0, r9, #256		/* wm0 */
++	mla	r1, r2, r0, r11
++	mla	r1, r3, r9, r1
++	mov	r1, r1, lsr #8
++	bic	r1, r1, #0xFF00		/* v1, both planes */
++	/* v = (v0*wc0 + v1*wc1 + 128) >> 8 */
++	ldr	r2, [sp, #20]
++	rsb	r3, r10, #256		/* wc0 */
++	mla	r0, r2, r3, r11
++	mla	r0, r1, r10, r0
++	mov	r0, r0, lsr #8
++	and	r1, r0, #255		/* plane klo    */
++	mov	r2, r0, lsr #16		/* plane klo+1  */
++	/* v = v0 + ((v1-v0)*kf + 42) / 85, truncating towards zero.
++	 * |x| <= 21462, so (|x|*49345)>>22 is exactly |x|/85 and the sign
++	 * of x selects floor() or -floor(); the flags from `adds` are still
++	 * live after the predicated negate, the ldr, mul and mov below. */
++	ldr	r0, [sp, #0]		/* kf */
++	sub	r3, r2, r1
++	mul	r2, r3, r0
++	adds	r2, r2, #42		/* x, sets N to the sign of x */
++	ldr	r0, [sp, #4]		/* 49345 */
++	rsblt	r2, r2, #0		/* |x| */
++	mul	r3, r2, r0
++	mov	r3, r3, lsr #22
++	rsblt	r3, r3, #0		/* -q when x < 0 */
++	add	r1, r1, r3
++	strb	r1, [r5, #\doff]
++.endm
++
++/*
++ * One pixel.  Live registers:
++ *	r4 sp, r5 dp, r7 tbl+off (node base), r8 wy1, r9 wm1, r10 wc1,
++ *	r11 packed lane bias, r12 wy0, r0-r3 scratch.
++ * Stack: [0] kf, [4] 49345, [8] pos, [12] kpos, [16] tbl, [20] v0 spill.
++ * \bgr selects the destination channel order, \alpha the 5th source byte.
++ */
++.macro	LUT_ROW	bgr, alpha
++	/* ---- fetch CMYK and turn it into a table offset ---------------- */
++	ldr	r8, [sp, #8]		/* pos  */
++	ldr	r9, [sp, #12]		/* kpos */
++	ldrb	r0, [r4], #1		/* c */
++	ldrb	r1, [r4], #1		/* m */
++	ldrb	r2, [r4], #1		/* y */
++	ldrb	r3, [r4], #1		/* k */
++	add	r0, r8, r0, lsl #1	/* &pos[c] */
++	add	r1, r8, r1, lsl #1	/* &pos[m] */
++	add	r2, r8, r2, lsl #1	/* &pos[y] */
++	ldrb	r9, [r9, r3]		/* kpos[k] = klo */
++	ldrh	r0, [r0]		/* pos[c] = ci<<8 | cf */
++	ldrh	r1, [r1]		/* pos[m] */
++	ldrh	r2, [r2]		/* pos[y] */
++	/* kf = k - 85*klo   (kstep = 255/(4-1) = 85) */
++	add	r8, r9, r9, lsl #2	/* 5*klo */
++	add	r8, r8, r8, lsl #4	/* 85*klo */
++	sub	r8, r3, r8
++	str	r8, [sp, #0]
++	/* off = (((klo*9 + ci)*9 + mi)*9 + yi)*3 */
++	add	r8, r9, r9, lsl #3	/* 9*klo */
++	add	r8, r8, r0, lsr #8	/* + ci */
++	add	r8, r8, r8, lsl #3
++	add	r8, r8, r1, lsr #8	/* + mi */
++	add	r8, r8, r8, lsl #3
++	add	r8, r8, r2, lsr #8	/* + yi */
++	add	r8, r8, r8, lsl #1	/* *3 */
++	ldr	r7, [sp, #16]
++	add	r7, r7, r8		/* b0 = tbl + off */
++	/* weights: w1 is the fraction, w0 = 256 - w1 */
++	and	r8, r2, #255		/* wy1 = yf */
++	and	r9, r1, #255		/* wm1 = mf */
++	and	r10, r0, #255		/* wc1 = cf */
++	rsb	r12, r8, #256		/* wy0 */
++	/* ---- the three output channels --------------------------------- */
++	CHAN	0, (2*\bgr)
++	CHAN	1, 1
++	CHAN	2, (2-2*\bgr)
++	/* ---- advance --------------------------------------------------- */
++.if \alpha
++	ldrb	r0, [r4], #1		/* source alpha */
++	strb	r0, [r5, #3]
++	add	r5, r5, #4
++.else
++	add	r5, r5, #3
++.endif
++.endm
++
++fz_slut_row_arm:
++	stmfd	sp!, {r4-r11, lr}
++	sub	sp, sp, #28
++
++	ldr	r4, [r0, #0]		/* sp */
++	ldr	r5, [r0, #4]		/* dp */
++	ldr	r6, [r0, #8]		/* w */
++	ldr	r12, [r0, #24]
++	str	r12, [sp, #8]		/* pos */
++	ldr	r12, [r0, #28]
++	str	r12, [sp, #12]		/* kpos */
++	ldr	r12, [r0, #20]
++	str	r12, [sp, #16]		/* tbl */
++	cmp	r6, #0
++	ble	9f
++
++	ldr	r11, =0x00800080	/* bias for the two packed lanes */
++	ldr	r12, =49345		/* floor(u/85) == (u*49345)>>22 */
++	str	r12, [sp, #4]
++	ldr	r12, [r0, #16]		/* alpha */
++	ldr	r0, [r0, #12]		/* bgr */
++
++	cmp	r0, #0
++	bne	1f
++	cmp	r12, #0
++	bne	3f
++0:	LUT_ROW	0, 0
++	subs	r6, r6, #1
++	bne	0b
++	b	9f
++3:	LUT_ROW	0, 1
++	subs	r6, r6, #1
++	bne	3b
++	b	9f
++1:	cmp	r12, #0
++	bne	2f
++4:	LUT_ROW	1, 0
++	subs	r6, r6, #1
++	bne	4b
++	b	9f
++2:	LUT_ROW	1, 1
++	subs	r6, r6, #1
++	bne	2b
++9:
++	add	sp, sp, #28
++	ldmfd	sp!, {r4-r11, pc}

@@ -21,6 +21,9 @@
 // CA 94129, USA, for further information.
 
 #include "mupdf/fitz.h"
+#ifdef FZ_JPX_TIMING
+#include "fz-timing.h"
+#endif
 
 #include "color-imp.h"
 #include "pixmap-imp.h"
@@ -825,6 +828,59 @@ fz_alpha_from_gray(fz_context *ctx, fz_pixmap *gray)
 	return alpha;
 }
 
+#ifdef FZ_CONVERT_FAST_CMYK
+/* Naive device CMYK -> RGB/BGR conversion, used to A/B against the ICC/lcms
+ * path (lcms runs in software float on ARMv4T).  R = 255 - min(255, C + K)
+ * etc., i.e. no black point compensation or ink limiting. */
+static fz_pixmap *
+fz_convert_cmyk_fast(fz_context *ctx, const fz_pixmap *pix, fz_colorspace *ds, int keep_alpha)
+{
+	int w = pix->w, h = pix->h;
+	int src_alpha = pix->n - 4;
+	int alpha = keep_alpha && src_alpha;
+	int bgr;
+	fz_pixmap *cvt;
+	int x, y;
+
+	bgr = (fz_colorspace_n(ctx, ds) == 3 && ds == fz_device_bgr(ctx));
+	cvt = fz_new_pixmap(ctx, ds, w, h, NULL, alpha);
+	for (y = 0; y < h; y++)
+	{
+		const unsigned char *sp = pix->samples + (size_t)y * pix->stride;
+		unsigned char *dp = cvt->samples + (size_t)y * cvt->stride;
+		for (x = 0; x < w; x++)
+		{
+			int c = sp[0], m = sp[1], yy = sp[2], k = sp[3];
+			int kk = 255 - k;
+			/* multiplicative (Beer-Lambert) model: the K ink multiplies
+			 * instead of adding, and the lcms black point is folded in so
+			 * that pure K gives ~(35,31,32) rather than black. */
+			int r = (255 - c) * kk / 255;
+			int g = (255 - m) * kk / 255;
+			int b = (255 - yy) * kk / 255;
+			r += (35 * k) / 255; g += (31 * k) / 255; b += (32 * k) / 255;
+			if (bgr) { dp[0] = (unsigned char)b; dp[1] = (unsigned char)g; dp[2] = (unsigned char)r; }
+			else { dp[0] = (unsigned char)r; dp[1] = (unsigned char)g; dp[2] = (unsigned char)b; }
+			if (alpha)
+				dp[3] = sp[4];
+			sp += pix->n;
+			dp += cvt->n;
+		}
+	}
+	return cvt;
+}
+#endif
+
+
+
+
+
+
+
+
+
+
+
 fz_pixmap *
 fz_alpha_from_rgb(fz_context *ctx, fz_pixmap *color)
 {
@@ -1207,8 +1263,652 @@ fz_pixmap_size(fz_context *ctx, fz_pixmap * pix)
 	return sizeof(*pix) + (size_t)pix->n * pix->w * pix->h;
 }
 
+/* The small CMYK LUT is the default device CMYK -> RGB/BGR conversion: it is
+ * within 42.6 dB PSNR of the ICC path on photographs and needs no floating
+ * point or ICC work at run time.  Define FZ_DISABLE_CMYK_LUT_SMALL to get the
+ * ICC (lcms) path back, or FZ_CONVERT_CMYK_LUT_SMALL to force it on. */
+#if defined(FZ_SMALL_DEVICE) && !defined(FZ_DISABLE_CMYK_LUT_SMALL)
+#define FZ_CONVERT_CMYK_LUT_SMALL 1
+#endif
+
+/* Counters for the timing build: how many CMYK->RGB/BGR conversions went
+ * through the LUT and how many fell back to the ICC path. */
+unsigned fz_cmyk_lut_hits = 0;
+unsigned fz_cmyk_icc_hits = 0;
+
+#ifdef FZ_CONVERT_CMYK_LUT_SMALL
+#include "pixmap-slut-table.h"
+/* Small variant: 9^3 nodes over C,M,Y (2.2KB per plane) at 4 levels of K.
+ * The whole table is < 9KB so every lookup hits L1; the price is coarser
+ * interpolation than the 17^3 version.  Integer only. */
+#include "color-imp.h"
+/* The node count and K planes come from the generated table. */
+#define FZ_SLUT_N FZ_SLUT_TABLE_N
+#define FZ_SLUT_PLANES FZ_SLUT_TABLE_PLANES
+#define FZ_SLUT_SIZE (FZ_SLUT_N * FZ_SLUT_N * FZ_SLUT_N * 3)
+#ifdef FZ_CONVERT_ASM
+/* The ARM kernel (fitz-asm/fz_slut_arm.S) reads the two neighbouring K
+ * planes at a fixed distance of FZ_SLUT_SIZE, so klo == PLANES-1 needs a
+ * fifth plane holding a copy of the last one.  Only the kernel build pays
+ * for the extra 2187 bytes. */
+#define FZ_SLUT_ALLOC_PLANES (FZ_SLUT_PLANES + 1)
+#else
+#define FZ_SLUT_ALLOC_PLANES FZ_SLUT_PLANES
+#endif
+static unsigned char fz_slut[FZ_SLUT_ALLOC_PLANES * FZ_SLUT_SIZE];
+static unsigned short fz_slut_pos[256];
+static unsigned char fz_slut_kpos[256]; /* K plane index, avoids a division per pixel */
+static int fz_slut_state;
+
+#ifdef FZ_CONVERT_ASM
+/* Arguments for one row of the CMYK LUT conversion.  The layout is part of
+ * the interface of the ARM kernel, which reads the fields at these exact
+ * offsets; the C reference below uses the same structure, so the two always
+ * see the same input. */
+struct fz_slut_asm_args {
+	const unsigned char *sp;	/* +0  source row, 4 or 5 bytes per pixel */
+	unsigned char *dp;		/* +4  destination row, 3 or 4 bytes per pixel */
+	int w;				/* +8  pixels in the row */
+	int bgr;			/* +12 destination channel order */
+	int alpha;			/* +16 source alpha byte kept and copied */
+	const unsigned char *tbl;	/* +20 LUT planes */
+	const unsigned short *pos;	/* +24 byte -> 16-bit node index */
+	const unsigned char *kpos;	/* +28 byte -> K plane index */
+};
+
+extern void fz_slut_row_arm(const struct fz_slut_asm_args *a);
+
+/* The kernel advances the source by 4+alpha bytes and the destination by
+ * 3+alpha bytes; the caller only uses it when that matches the pixmaps.
+ * These checks fail the CE build if the structure layout or the distance
+ * between K planes ever drifts away from what the assembly assumes. */
+typedef char fz_slut_asm_args_layout_check[
+	sizeof(struct fz_slut_asm_args) == 32
+	&& offsetof(struct fz_slut_asm_args, sp) == 0
+	&& offsetof(struct fz_slut_asm_args, dp) == 4
+	&& offsetof(struct fz_slut_asm_args, w) == 8
+	&& offsetof(struct fz_slut_asm_args, bgr) == 12
+	&& offsetof(struct fz_slut_asm_args, alpha) == 16
+	&& offsetof(struct fz_slut_asm_args, tbl) == 20
+	&& offsetof(struct fz_slut_asm_args, pos) == 24
+	&& offsetof(struct fz_slut_asm_args, kpos) == 28
+	? 1 : -1];
+typedef char fz_slut_asm_plane_check[(FZ_SLUT_SIZE == 2187) ? 1 : -1];
+
+static void fz_slut_selftest(fz_context *ctx);
+#endif /* FZ_CONVERT_ASM */
+
+static void fz_slut_build(fz_context *ctx, fz_default_colorspaces *default_cs, fz_color_params params)
+{
+	int k;
+	(void)ctx; (void)default_cs; (void)params;
+	if (fz_slut_state)
+		return;
+	/* The table is precomputed at build time (diag/gen-slut.c) so no ICC
+	 * conversion happens on the device. */
+	for (k = 0; k < 256; k++)
+	{
+		int pos = k * ((FZ_SLUT_N - 1) * 256 - 1) / 255;
+		fz_slut_pos[k] = (unsigned short)pos;
+		fz_slut_kpos[k] = (unsigned char)(k * (FZ_SLUT_PLANES - 1) / 255);
+	}
+	memcpy(fz_slut, fz_slut_table, sizeof(fz_slut_table));
+#ifdef FZ_CONVERT_ASM
+	memcpy(fz_slut + FZ_SLUT_PLANES * FZ_SLUT_SIZE,
+		fz_slut + (FZ_SLUT_PLANES - 1) * FZ_SLUT_SIZE, FZ_SLUT_SIZE);
+	fz_slut_selftest(ctx);
+#endif
+	fz_slut_state = 2;
+}
+
+#ifdef FZ_CONVERT_ASM
+/* Reference implementation of one row: this is the loop that
+ * fz_convert_cmyk_slut() used before the ARM kernel existed, with the table
+ * pointers and the strides made explicit.  It is the definition of the
+ * expected output; the kernel must match it bit for bit, which
+ * fz_slut_selftest() checks on the device.
+ *
+ * sstep/dstep are passed separately because the kernel derives them from
+ * `alpha`; they differ when a source alpha byte is dropped instead of
+ * copied (sstep 5, dstep 3), and that case stays on this path. */
+static void
+fz_slut_row_c(const struct fz_slut_asm_args *a, int sstep, int dstep)
+{
+	const unsigned char *sp = a->sp;
+	unsigned char *dp = a->dp;
+	int w = a->w;
+	int bgr = a->bgr;
+	int alpha = a->alpha;
+	const unsigned char *tbl = a->tbl;
+	const unsigned short *pos = a->pos;
+	const unsigned char *kpos = a->kpos;
+	const int N = FZ_SLUT_N;
+	const int S1 = N * 3, S2 = N * N * 3;
+	const int kstep = 255 / (FZ_SLUT_PLANES - 1);
+	int x;
+
+	for (x = 0; x < w; x++)
+	{
+		int c = sp[0], m = sp[1], yy = sp[2], k = sp[3];
+		int pc = pos[c], pm = pos[m], py = pos[yy];
+		int ci = pc >> 8, mi = pm >> 8, yi = py >> 8;
+		int cf = pc & 255, mf = pm & 255, yf = py & 255;
+		int klo = kpos[k];
+		int kf = k - klo * kstep;
+		int ch, rr = 0, gg = 0, bb = 0;
+		const unsigned char *b0, *b1;
+		int off;
+		int wy0 = 256 - yf, wy1 = yf;
+		int wm0 = 256 - mf, wm1 = mf;
+		int wc0 = 256 - cf, wc1 = cf;
+
+		if (ci > N-2) ci = N-2;
+		if (mi > N-2) mi = N-2;
+		if (yi > N-2) yi = N-2;
+		off = ((ci * N + mi) * N + yi) * 3;
+		b0 = tbl + klo * FZ_SLUT_SIZE + off;
+		b1 = (klo + 1 < FZ_SLUT_PLANES) ? (tbl + (klo + 1) * FZ_SLUT_SIZE + off) : b0;
+		for (ch = 0; ch < 3; ch++)
+		{
+			int v0, v1;
+			int a00 = (b0[ch] * wy0 + b0[ch+3] * wy1 + 128) >> 8;
+			int a01 = (b0[ch+S1] * wy0 + b0[ch+S1+3] * wy1 + 128) >> 8;
+			int a10 = (b0[ch+S2] * wy0 + b0[ch+S2+3] * wy1 + 128) >> 8;
+			int a11 = (b0[ch+S2+S1] * wy0 + b0[ch+S2+S1+3] * wy1 + 128) >> 8;
+			v0 = ((a00 * wm0 + a01 * wm1 + 128) >> 8);
+			v1 = ((a10 * wm0 + a11 * wm1 + 128) >> 8);
+			v0 = (v0 * wc0 + v1 * wc1 + 128) >> 8;
+			a00 = (b1[ch] * wy0 + b1[ch+3] * wy1 + 128) >> 8;
+			a01 = (b1[ch+S1] * wy0 + b1[ch+S1+3] * wy1 + 128) >> 8;
+			a10 = (b1[ch+S2] * wy0 + b1[ch+S2+3] * wy1 + 128) >> 8;
+			a11 = (b1[ch+S2+S1] * wy0 + b1[ch+S2+S1+3] * wy1 + 128) >> 8;
+			v1 = ((a00 * wm0 + a01 * wm1 + 128) >> 8);
+			{
+				int v2 = ((a10 * wm0 + a11 * wm1 + 128) >> 8);
+				v1 = (v1 * wc0 + v2 * wc1 + 128) >> 8;
+			}
+			{
+				int v = v0 + ((v1 - v0) * kf + kstep/2) / kstep;
+				if (ch == 0) rr = v; else if (ch == 1) gg = v; else bb = v;
+			}
+		}
+		if (bgr) { dp[0] = (unsigned char)bb; dp[1] = (unsigned char)gg; dp[2] = (unsigned char)rr; }
+		else { dp[0] = (unsigned char)rr; dp[1] = (unsigned char)gg; dp[2] = (unsigned char)bb; }
+		if (alpha)
+			dp[3] = sp[4];
+		sp += sstep;
+		dp += dstep;
+	}
+}
+
+/* One-off bit-exactness check of the ARM kernel against the C reference.
+ * It runs when the LUT is first built (once per process) on 4 x 4096
+ * pseudo-random pixels, covering both destination channel orders with and
+ * without the alpha byte, and logs
+ *	slut asm selftest mismatches=N maxdiff=D
+ * A non-zero count is a bug, not a tolerance issue: the two
+ * implementations are required to be identical. */
+static void
+fz_slut_selftest(fz_context *ctx)
+{
+	static unsigned char src[512 * 5];
+	static unsigned char dref[512 * 4 + 16];
+	static unsigned char dasm[512 * 4 + 16];
+	static const unsigned char edge[16][4] = {
+		{ 0, 0, 0, 0 }, { 255, 255, 255, 255 }, { 255, 255, 255, 0 },
+		{ 0, 0, 0, 254 }, { 0, 0, 0, 255 }, { 0, 0, 0, 84 },
+		{ 0, 0, 0, 85 }, { 0, 0, 0, 86 }, { 0, 0, 0, 169 },
+		{ 0, 0, 0, 170 }, { 0, 0, 0, 171 }, { 255, 0, 0, 0 },
+		{ 0, 255, 0, 0 }, { 0, 0, 255, 0 }, { 128, 128, 128, 128 },
+		{ 1, 2, 3, 4 },
+	};
+	unsigned seed = 0x5eed1234u;
+	unsigned mismatches = 0, maxdiff = 0;
+	int cfg, chunk, i;
+
+	if (!ctx)
+		return;
+	for (cfg = 0; cfg < 4; cfg++)
+	{
+		int bgr = cfg & 1;
+		int alpha = (cfg >> 1) & 1;
+		int cfg_mism = 0, cfg_max = 0;
+
+		for (chunk = 0; chunk < 8; chunk++)
+		{
+			struct fz_slut_asm_args a;
+
+			for (i = 0; i < 512; i++)
+			{
+				unsigned char *s = src + i * (4 + alpha);
+				if (chunk == 0 && i < (int)(sizeof(edge) / sizeof(edge[0])))
+				{
+					s[0] = edge[i][0]; s[1] = edge[i][1];
+					s[2] = edge[i][2]; s[3] = edge[i][3];
+				}
+				else
+				{
+					seed = seed * 1103515245u + 12345u;
+					s[0] = (unsigned char)(seed >> 16);
+					seed = seed * 1103515245u + 12345u;
+					s[1] = (unsigned char)(seed >> 16);
+					seed = seed * 1103515245u + 12345u;
+					s[2] = (unsigned char)(seed >> 16);
+					seed = seed * 1103515245u + 12345u;
+					s[3] = (unsigned char)(seed >> 16);
+				}
+				if (alpha)
+					s[4] = (unsigned char)(i * 37 + 11);
+			}
+			memset(dref, 0x5A, sizeof(dref));
+			memset(dasm, 0x5A, sizeof(dasm));
+			a.sp = src;
+			a.w = 512;
+			a.bgr = bgr;
+			a.alpha = alpha;
+			a.tbl = fz_slut;
+			a.pos = fz_slut_pos;
+			a.kpos = fz_slut_kpos;
+			a.dp = dref;
+			fz_slut_row_c(&a, 4 + alpha, 3 + alpha);
+			a.dp = dasm;
+			fz_slut_row_arm(&a);
+			for (i = 0; i < (int)sizeof(dref); i++)
+			{
+				int d = (int)dref[i] - (int)dasm[i];
+				if (d < 0)
+					d = -d;
+				if (d)
+				{
+					cfg_mism++;
+					if (d > cfg_max)
+						cfg_max = d;
+					if (d > (int)maxdiff)
+						maxdiff = d;
+				}
+			}
+		}
+		mismatches += cfg_mism;
+		fz_warn(ctx, "slut asm selftest bgr=%d alpha=%d mismatches=%d maxdiff=%d",
+			bgr, alpha, cfg_mism, cfg_max);
+	}
+	fz_warn(ctx, "slut asm selftest mismatches=%u maxdiff=%u", mismatches, maxdiff);
+}
+#endif /* FZ_CONVERT_ASM */
+
+/* Single colour CMYK -> RGB/BGR through the embedded 9^3 table.  Used by the
+ * Separation/DeviceN converter so that spot colours do not need an ICC link
+ * (which costs seconds on ARMv4T).  Returns 0 if the table is unavailable. */
+int fz_cmyk_slut_convert_color(fz_context *ctx, const float *cmyk, float *out, int bgr)
+{
+	int c, m, y, k, ci, mi, yi, cf, mf, yf, ch;
+	int klo, kstep, kf;
+	const int N = FZ_SLUT_N;
+	int vv[2];
+	const int S1 = N * 3, S2 = N * N * 3;
+	int off;
+	const unsigned char *b0, *b1;
+	int wy0, wy1, wm0, wm1, wc0, wc1;
+
+	fz_slut_build(ctx, NULL, fz_default_color_params);
+	if (fz_slut_state != 2)
+		return 0;
+
+	c = (int)(cmyk[0] * 255.0f + 0.5f); if (c < 0) c = 0; if (c > 255) c = 255;
+	m = (int)(cmyk[1] * 255.0f + 0.5f); if (m < 0) m = 0; if (m > 255) m = 255;
+	y = (int)(cmyk[2] * 255.0f + 0.5f); if (y < 0) y = 0; if (y > 255) y = 255;
+	k = (int)(cmyk[3] * 255.0f + 0.5f); if (k < 0) k = 0; if (k > 255) k = 255;
+
+	{
+		int pc = fz_slut_pos[c], pm = fz_slut_pos[m], py = fz_slut_pos[y];
+		ci = pc >> 8; mi = pm >> 8; yi = py >> 8;
+		cf = pc & 255; mf = pm & 255; yf = py & 255;
+	}
+	if (ci > N-2) ci = N-2;
+	if (mi > N-2) mi = N-2;
+	if (yi > N-2) yi = N-2;
+	klo = k * (FZ_SLUT_PLANES - 1) / 255;
+	kstep = 255 / (FZ_SLUT_PLANES - 1);
+	kf = k - klo * kstep;
+	off = ((ci * N + mi) * N + yi) * 3;
+	b0 = &fz_slut[klo * FZ_SLUT_SIZE] + off;
+	b1 = (klo + 1 < FZ_SLUT_PLANES) ? (&fz_slut[(klo + 1) * FZ_SLUT_SIZE] + off) : b0;
+	wy0 = 256 - yf; wy1 = yf;
+	wm0 = 256 - mf; wm1 = mf;
+	wc0 = 256 - cf; wc1 = cf;
+	for (ch = 0; ch < 3; ch++)
+	{
+		int a00 = (b0[ch] * wy0 + b0[ch+3] * wy1 + 128) >> 8;
+		int a01 = (b0[ch+S1] * wy0 + b0[ch+S1+3] * wy1 + 128) >> 8;
+		int a10 = (b0[ch+S2] * wy0 + b0[ch+S2+3] * wy1 + 128) >> 8;
+		int a11 = (b0[ch+S2+S1] * wy0 + b0[ch+S2+S1+3] * wy1 + 128) >> 8;
+		int v0 = ((a00 * wm0 + a01 * wm1 + 128) >> 8);
+		int v2 = ((a10 * wm0 + a11 * wm1 + 128) >> 8);
+		int v;
+		v0 = (v0 * wc0 + v2 * wc1 + 128) >> 8;
+		a00 = (b1[ch] * wy0 + b1[ch+3] * wy1 + 128) >> 8;
+		a01 = (b1[ch+S1] * wy0 + b1[ch+S1+3] * wy1 + 128) >> 8;
+		a10 = (b1[ch+S2] * wy0 + b1[ch+S2+3] * wy1 + 128) >> 8;
+		a11 = (b1[ch+S2+S1] * wy0 + b1[ch+S2+S1+3] * wy1 + 128) >> 8;
+		vv[0] = ((a00 * wm0 + a01 * wm1 + 128) >> 8);
+		vv[1] = ((a10 * wm0 + a11 * wm1 + 128) >> 8);
+		vv[1] = (vv[0] * wc0 + vv[1] * wc1 + 128) >> 8;
+		v = v0 + ((vv[1] - v0) * kf + kstep/2) / kstep;
+		if (v < 0) v = 0; if (v > 255) v = 255;
+		if (ch == 0) out[bgr ? 2 : 0] = v / 255.0f;
+		else if (ch == 1) out[1] = v / 255.0f;
+		else out[bgr ? 0 : 2] = v / 255.0f;
+	}
+	return 1;
+}
+
+static fz_pixmap *
+fz_convert_cmyk_slut(fz_context *ctx, const fz_pixmap *pix, fz_colorspace *ds,
+	fz_default_colorspaces *default_cs, fz_color_params color_params, int keep_alpha)
+{
+	int w = pix->w, h = pix->h;
+	int src_alpha = pix->n - 4;
+	int alpha = keep_alpha && src_alpha;
+	int bgr = (ds == fz_device_bgr(ctx));
+	fz_pixmap *cvt;
+	int x, y;
+#ifdef FZ_JPX_TIMING
+	double loop_t0;
+#endif
+
+	fz_slut_build(ctx, default_cs, color_params);
+	if (fz_slut_state != 2)
+		return NULL;
+	cvt = fz_new_pixmap(ctx, ds, w, h, NULL, alpha);
+#ifdef FZ_CONVERT_ASM
+	/* Same loop as below, but with the row kernel or, when a source alpha
+	 * byte is dropped instead of copied (sstep 5, dstep 3), the reference
+	 * row function: the kernel derives both strides from alpha. */
+	{
+		struct fz_slut_asm_args args;
+		int sstep = pix->n;
+		args.w = w;
+		args.bgr = bgr;
+		args.alpha = alpha;
+		args.tbl = fz_slut;
+		args.pos = fz_slut_pos;
+		args.kpos = fz_slut_kpos;
+		if (sstep == 4 + alpha && cvt->n == 3 + alpha)
+		{
+#ifdef FZ_JPX_TIMING
+			loop_t0 = FZ_NOW_MS();
+#endif
+			for (y = 0; y < h; y++)
+			{
+				args.sp = pix->samples + (size_t)y * pix->stride;
+				args.dp = cvt->samples + (size_t)y * cvt->stride;
+				fz_slut_row_arm(&args);
+			}
+#ifdef FZ_JPX_TIMING
+			/* The row loop alone, without the pixmap allocation above:
+			 * this is the number that tells the C and asm libraries apart. */
+			fz_warn(ctx, "slut row loop %dx%d asm=1 ms=%u", w, h,
+				(unsigned)(FZ_NOW_MS() - loop_t0));
+#endif
+			return cvt;
+		}
+#ifdef FZ_JPX_TIMING
+		loop_t0 = FZ_NOW_MS();
+#endif
+		for (y = 0; y < h; y++)
+		{
+			args.sp = pix->samples + (size_t)y * pix->stride;
+			args.dp = cvt->samples + (size_t)y * cvt->stride;
+			fz_slut_row_c(&args, sstep, cvt->n);
+		}
+#ifdef FZ_JPX_TIMING
+		fz_warn(ctx, "slut row loop %dx%d asm=0 ms=%u", w, h,
+			(unsigned)(FZ_NOW_MS() - loop_t0));
+#endif
+	}
+#else
+#ifdef FZ_JPX_TIMING
+	loop_t0 = FZ_NOW_MS();
+#endif
+	for (y = 0; y < h; y++)
+	{
+		const unsigned char *sp = pix->samples + (size_t)y * pix->stride;
+		unsigned char *dp = cvt->samples + (size_t)y * cvt->stride;
+		for (x = 0; x < w; x++)
+		{
+			int c = sp[0], m = sp[1], yy = sp[2], k = sp[3];
+			int pc = fz_slut_pos[c], pm = fz_slut_pos[m], py = fz_slut_pos[yy];
+			int ci = pc >> 8, mi = pm >> 8, yi = py >> 8;
+			int cf = pc & 255, mf = pm & 255, yf = py & 255;
+			int klo = fz_slut_kpos[k];
+			int kstep = 255 / (FZ_SLUT_PLANES - 1);
+			int kf = k - klo * kstep;
+			int ch, rr = 0, gg = 0, bb = 0;
+			const int N = FZ_SLUT_N;
+			const int S1 = N * 3, S2 = N * N * 3;
+			if (ci > N-2) ci = N-2;
+			if (mi > N-2) mi = N-2;
+			if (yi > N-2) yi = N-2;
+			{
+			int off = ((ci * N + mi) * N + yi) * 3;
+			const unsigned char *b0 = &fz_slut[klo * FZ_SLUT_SIZE] + off;
+			const unsigned char *b1 = (klo + 1 < FZ_SLUT_PLANES) ?
+				(&fz_slut[(klo + 1) * FZ_SLUT_SIZE] + off) : b0;
+			int wy0 = 256 - yf, wy1 = yf;
+			int wm0 = 256 - mf, wm1 = mf;
+			int wc0 = 256 - cf, wc1 = cf;
+			for (ch = 0; ch < 3; ch++)
+			{
+				int v0, v1;
+				int a00 = (b0[ch] * wy0 + b0[ch+3] * wy1 + 128) >> 8;
+				int a01 = (b0[ch+S1] * wy0 + b0[ch+S1+3] * wy1 + 128) >> 8;
+				int a10 = (b0[ch+S2] * wy0 + b0[ch+S2+3] * wy1 + 128) >> 8;
+				int a11 = (b0[ch+S2+S1] * wy0 + b0[ch+S2+S1+3] * wy1 + 128) >> 8;
+				v0 = ((a00 * wm0 + a01 * wm1 + 128) >> 8);
+				v1 = ((a10 * wm0 + a11 * wm1 + 128) >> 8);
+				v0 = (v0 * wc0 + v1 * wc1 + 128) >> 8;
+				a00 = (b1[ch] * wy0 + b1[ch+3] * wy1 + 128) >> 8;
+				a01 = (b1[ch+S1] * wy0 + b1[ch+S1+3] * wy1 + 128) >> 8;
+				a10 = (b1[ch+S2] * wy0 + b1[ch+S2+3] * wy1 + 128) >> 8;
+				a11 = (b1[ch+S2+S1] * wy0 + b1[ch+S2+S1+3] * wy1 + 128) >> 8;
+				v1 = ((a00 * wm0 + a01 * wm1 + 128) >> 8);
+				{
+					int v2 = ((a10 * wm0 + a11 * wm1 + 128) >> 8);
+					v1 = (v1 * wc0 + v2 * wc1 + 128) >> 8;
+				}
+				{
+					int v = v0 + ((v1 - v0) * kf + kstep/2) / kstep;
+					if (ch == 0) rr = v; else if (ch == 1) gg = v; else bb = v;
+				}
+			}
+			}
+			if (bgr) { dp[0] = (unsigned char)bb; dp[1] = (unsigned char)gg; dp[2] = (unsigned char)rr; }
+			else { dp[0] = (unsigned char)rr; dp[1] = (unsigned char)gg; dp[2] = (unsigned char)bb; }
+			if (alpha)
+				dp[3] = sp[4];
+			sp += pix->n;
+			dp += cvt->n;
+		}
+	}
+#ifdef FZ_JPX_TIMING
+	fz_warn(ctx, "slut row loop %dx%d asm=0 ms=%u", w, h,
+		(unsigned)(FZ_NOW_MS() - loop_t0));
+#endif
+#endif
+	return cvt;
+}
+#endif /* FZ_CONVERT_CMYK_LUT_SMALL */
+
+#ifdef FZ_CONVERT_CMYK_LUT
+/* 17^3 LUT over C,M,Y built through the normal ICC conversion, evaluated at
+ * 8 levels of K; lookup is integer trilinear interpolation inside a plane
+ * and a linear blend between the two neighbouring K planes.  This keeps the
+ * K response (dark/mid tones) close to lcms, which a single K-attenuation
+ * curve cannot.  Table size: 8*17^3*3 = 118KB. */
+#include "color-imp.h"
+#define FZ_CMYK_LUT_N 17
+#define FZ_CMYK_LUT_PLANES 8
+#define FZ_CMYK_LUT_SHIFT 4
+#define FZ_CMYK_LUT_SIZE (FZ_CMYK_LUT_N * FZ_CMYK_LUT_N * FZ_CMYK_LUT_N * 3)
+static unsigned char fz_cmyk_lut[FZ_CMYK_LUT_PLANES * FZ_CMYK_LUT_SIZE];
+static int fz_cmyk_lut_state; /* 0 not built, 1 building, 2 ready, -1 failed */
+
+static void fz_cmyk_build_lut(fz_context *ctx, fz_default_colorspaces *default_cs, fz_color_params params)
+{
+	int c, m, y, p;
+	fz_pixmap *src = NULL, *dst = NULL;
+	fz_colorspace *cmyk_cs, *rgb_cs;
+	const int n = FZ_CMYK_LUT_N;
+	const int npix = FZ_CMYK_LUT_N * FZ_CMYK_LUT_N * FZ_CMYK_LUT_N;
+
+	if (fz_cmyk_lut_state || !default_cs)
+		return;
+	fz_cmyk_lut_state = 1;
+	fz_try(ctx)
+	{
+		cmyk_cs = fz_default_cmyk(ctx, default_cs);
+		rgb_cs = fz_default_rgb(ctx, default_cs);
+		if (!cmyk_cs) cmyk_cs = fz_device_cmyk(ctx);
+		if (!rgb_cs) rgb_cs = fz_device_rgb(ctx);
+		for (p = 0; p < FZ_CMYK_LUT_PLANES; p++)
+		{
+			int kk = p * 255 / (FZ_CMYK_LUT_PLANES - 1);
+			src = fz_new_pixmap(ctx, cmyk_cs, npix, 1, NULL, 0);
+			dst = fz_new_pixmap(ctx, rgb_cs, npix, 1, NULL, 0);
+			for (c = 0; c < n; c++)
+				for (m = 0; m < n; m++)
+					for (y = 0; y < n; y++)
+					{
+						int i = (c * n + m) * n + y;
+						src->samples[i*4+0] = (unsigned char)(c * 255 / (n - 1));
+						src->samples[i*4+1] = (unsigned char)(m * 255 / (n - 1));
+						src->samples[i*4+2] = (unsigned char)(y * 255 / (n - 1));
+						src->samples[i*4+3] = (unsigned char)kk;
+					}
+			fz_convert_pixmap_samples(ctx, src, dst, NULL, default_cs, params, 0);
+			for (c = 0; c < n; c++)
+				for (m = 0; m < n; m++)
+					for (y = 0; y < n; y++)
+					{
+						int i = (c * n + m) * n + y;
+						fz_cmyk_lut[p * FZ_CMYK_LUT_SIZE + i*3+0] = dst->samples[i*3+0];
+						fz_cmyk_lut[p * FZ_CMYK_LUT_SIZE + i*3+1] = dst->samples[i*3+1];
+						fz_cmyk_lut[p * FZ_CMYK_LUT_SIZE + i*3+2] = dst->samples[i*3+2];
+					}
+			fz_drop_pixmap(ctx, src); src = NULL;
+			fz_drop_pixmap(ctx, dst); dst = NULL;
+		}
+		fz_cmyk_lut_state = 2;
+	}
+	fz_always(ctx)
+	{
+		fz_drop_pixmap(ctx, src);
+		fz_drop_pixmap(ctx, dst);
+	}
+	fz_catch(ctx)
+	{
+		fz_report_error(ctx);
+		fz_cmyk_lut_state = -1;
+	}
+}
+
+static fz_pixmap *
+fz_convert_cmyk_lut(fz_context *ctx, const fz_pixmap *pix, fz_colorspace *ds,
+	fz_default_colorspaces *default_cs, fz_color_params color_params, int keep_alpha)
+{
+	int w = pix->w, h = pix->h;
+	int src_alpha = pix->n - 4;
+	int alpha = keep_alpha && src_alpha;
+	int bgr = (ds == fz_device_bgr(ctx));
+	fz_pixmap *cvt;
+	int x, y;
+
+	fz_cmyk_build_lut(ctx, default_cs, color_params);
+	if (fz_cmyk_lut_state != 2)
+		return NULL;
+	cvt = fz_new_pixmap(ctx, ds, w, h, NULL, alpha);
+	for (y = 0; y < h; y++)
+	{
+		const unsigned char *sp = pix->samples + (size_t)y * pix->stride;
+		unsigned char *dp = cvt->samples + (size_t)y * cvt->stride;
+		for (x = 0; x < w; x++)
+		{
+			int c = sp[0], m = sp[1], yy = sp[2], k = sp[3];
+			int ci = c >> 4, mi = m >> 4, yi = yy >> 4;
+			int cf = c & 15, mf = m & 15, yf = yy & 15;
+			int klo = k * (FZ_CMYK_LUT_PLANES - 1) / 255;
+			int kstep = 255 / (FZ_CMYK_LUT_PLANES - 1);
+			int kf = k - klo * kstep;
+			int ch, rr = 0, gg = 0, bb = 0;
+			const int N = FZ_CMYK_LUT_N;
+			for (ch = 0; ch < 3; ch++)
+			{
+				int pl, vv[2];
+				for (pl = 0; pl < 2; pl++)
+				{
+					const int p = (klo + pl < FZ_CMYK_LUT_PLANES) ? klo + pl : FZ_CMYK_LUT_PLANES - 1;
+					const unsigned char *base = &fz_cmyk_lut[p * FZ_CMYK_LUT_SIZE];
+					const unsigned char *p000 = &base[((ci * N + mi) * N + yi) * 3];
+					const unsigned char *p001 = p000 + 3;
+					const unsigned char *p010 = &base[((ci * N + mi + 1) * N + yi) * 3];
+					const unsigned char *p011 = p010 + 3;
+					const unsigned char *p100 = &base[(((ci + 1) * N + mi) * N + yi) * 3];
+					const unsigned char *p101 = p100 + 3;
+					const unsigned char *p110 = &base[(((ci + 1) * N + mi + 1) * N + yi) * 3];
+					const unsigned char *p111 = p110 + 3;
+					int v00 = p000[ch] * (16 - yf) + p001[ch] * yf;
+					int v01 = p010[ch] * (16 - yf) + p011[ch] * yf;
+					int v10 = p100[ch] * (16 - yf) + p101[ch] * yf;
+					int v11 = p110[ch] * (16 - yf) + p111[ch] * yf;
+					int v0 = v00 * (16 - mf) + v01 * mf;
+					int v1 = v10 * (16 - mf) + v11 * mf;
+					vv[pl] = (v0 * (16 - cf) + v1 * cf) >> 12;
+				}
+				{
+					int v = vv[0] + ((vv[1] - vv[0]) * kf + kstep/2) / kstep;
+					if (ch == 0) rr = v; else if (ch == 1) gg = v; else bb = v;
+				}
+			}
+			if (bgr) { dp[0] = (unsigned char)bb; dp[1] = (unsigned char)gg; dp[2] = (unsigned char)rr; }
+			else { dp[0] = (unsigned char)rr; dp[1] = (unsigned char)gg; dp[2] = (unsigned char)bb; }
+			if (alpha)
+				dp[3] = sp[4];
+			sp += pix->n;
+			dp += cvt->n;
+		}
+	}
+	return cvt;
+}
+#endif /* FZ_CONVERT_CMYK_LUT */
+
+
+
+
+
+
+
+
+static fz_pixmap *
+fz_convert_pixmap_impl(fz_context *ctx, const fz_pixmap *pix, fz_colorspace *ds, fz_colorspace *prf, fz_default_colorspaces *default_cs, fz_color_params color_params, int keep_alpha);
+
 fz_pixmap *
 fz_convert_pixmap(fz_context *ctx, const fz_pixmap *pix, fz_colorspace *ds, fz_colorspace *prf, fz_default_colorspaces *default_cs, fz_color_params color_params, int keep_alpha)
+{
+#ifdef FZ_JPX_TIMING
+	double _cv_t0 = FZ_NOW_MS();
+	fz_pixmap *r = fz_convert_pixmap_impl(ctx, pix, ds, prf, default_cs, color_params, keep_alpha);
+	fz_warn(ctx, "convert %s -> %s %dx%d n=%d ms=%u",
+		pix->colorspace ? pix->colorspace->name : "?",
+		ds ? ds->name : "?", pix->w, pix->h, pix->n,
+		(unsigned)((unsigned)(FZ_NOW_MS() - _cv_t0)));
+	return r;
+#else
+	return fz_convert_pixmap_impl(ctx, pix, ds, prf, default_cs, color_params, keep_alpha);
+#endif
+}
+
+static fz_pixmap *
+fz_convert_pixmap_impl(fz_context *ctx, const fz_pixmap *pix, fz_colorspace *ds, fz_colorspace *prf, fz_default_colorspaces *default_cs, fz_color_params color_params, int keep_alpha)
 {
 	fz_pixmap *cvt;
 	int src_alpha = pix->alpha;
@@ -1221,6 +1921,91 @@ fz_convert_pixmap(fz_context *ctx, const fz_pixmap *pix, fz_colorspace *ds, fz_c
 		/* Alpha only pixmaps are treated as devicegray, with no alpha. */
 		src_alpha = 0;
 	}
+
+#ifdef FZ_CONVERT_CMYK_LUT_SMALL
+	/* The LUT is used for device CMYK -> RGB/BGR even when a proofing or
+	 * OutputIntent profile (prf) is supplied: the table already encodes the
+	 * default ICC conversion (42.6 dB PSNR on photographs) and this avoids
+	 * lcms work on every band.  Define FZ_CMYK_LUT_STRICT to keep the strict
+	 * behaviour (prf forces the ICC path). */
+	if (
+#ifdef FZ_CMYK_LUT_STRICT
+		!prf &&
+#endif
+		pix->seps == NULL && ds != NULL &&
+		fz_colorspace_is_cmyk(ctx, pix->colorspace) &&
+		(ds == fz_device_rgb(ctx) || ds == fz_device_bgr(ctx)))
+	{
+#ifdef FZ_JPX_TIMING
+		double _lt = FZ_NOW_MS();
+#endif
+		cvt = fz_convert_cmyk_slut(ctx, pix, ds, default_cs, color_params, keep_alpha);
+#ifdef FZ_JPX_TIMING
+		if (cvt)
+			fz_warn(ctx, "img lut %s -> %s %dx%d ms=%u", pix->colorspace->name, ds->name,
+				pix->w, pix->h, (unsigned)(FZ_NOW_MS() - _lt));
+#endif
+		if (cvt)
+		{
+			fz_cmyk_lut_hits++;
+			return cvt;
+		}
+	}
+#endif
+#ifdef FZ_CONVERT_CMYK_LUT_SMALL
+	if (!prf && pix->seps == NULL && ds != NULL &&
+		fz_colorspace_is_cmyk(ctx, pix->colorspace) &&
+		(ds == fz_device_rgb(ctx) || ds == fz_device_bgr(ctx)))
+	{
+		fz_cmyk_icc_hits++; /* fell through to the ICC path */
+#ifdef FZ_JPX_TIMING
+		fz_warn(ctx, "img icc %s -> %s %dx%d", pix->colorspace->name, ds->name, pix->w, pix->h);
+#endif
+	}
+#endif
+#ifdef FZ_CONVERT_CMYK_LUT
+	if (!prf && pix->seps == NULL && ds != NULL &&
+		fz_colorspace_is_cmyk(ctx, pix->colorspace) &&
+		(ds == fz_device_rgb(ctx) || ds == fz_device_bgr(ctx)))
+	{
+		cvt = fz_convert_cmyk_lut(ctx, pix, ds, default_cs, color_params, keep_alpha);
+		if (cvt)
+			return cvt;
+		/* fall through to the normal path if the LUT could not be built */
+	}
+#endif
+#ifdef FZ_CONVERT_FAST_CMYK
+	if (!prf && pix->seps == NULL && ds != NULL &&
+		fz_colorspace_is_cmyk(ctx, pix->colorspace) &&
+		(ds == fz_device_rgb(ctx) || ds == fz_device_bgr(ctx)))
+	{
+		cvt = fz_convert_cmyk_fast(ctx, pix, ds, keep_alpha);
+		cvt->x = pix->x;
+		cvt->y = pix->y;
+		cvt->xres = pix->xres;
+		cvt->yres = pix->yres;
+		if (pix->flags & FZ_PIXMAP_FLAG_INTERPOLATE)
+			cvt->flags |= FZ_PIXMAP_FLAG_INTERPOLATE;
+		return cvt;
+	}
+#endif
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 	cvt = fz_new_pixmap(ctx, ds, pix->w, pix->h, pix->seps, keep_alpha && src_alpha);
 

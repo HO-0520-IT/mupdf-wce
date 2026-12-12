@@ -1,0 +1,576 @@
+--- a/source/fitz/load-jpx.c
++++ b/source/fitz/load-jpx.c
+@@ -21,12 +21,49 @@
+ // CA 94129, USA, for further information.
+ 
+ #include "mupdf/fitz.h"
++#ifdef FZ_JPX_AUTO
++#include <math.h>
++#endif
+ 
+ #include "pixmap-imp.h"
+ 
+ #include <assert.h>
+ #include <string.h>
+ 
++#ifdef FZ_JPX_TIMING
++#ifdef _WIN32
++#include <windows.h>
++#define JPX_NOW_MS() ((double)GetTickCount())
++#else
++#include <time.h>
++#define JPX_NOW_MS() ((double)clock() * 1000.0 / CLOCKS_PER_SEC)
++#endif
++#endif
++
++/* Approximate openjpeg component-buffer budget. 1404x2006 CMYK at full
++ * resolution needs ~45MB; 1/2 needs ~11.3MB. Override for diagnostics. */
++#ifndef FZ_JPX_MEM_BUDGET
++#define FZ_JPX_MEM_BUDGET (16u << 20)
++#endif
++
++/* Decode down to half the requested resolution and let the draw device scale
++ * back up: the 9/7 IDWT, T1 and the component copy all shrink by 4x, which is
++ * the difference between ~3 s and ~0.9 s for a full-page scan on ARMv4T.
++ * Define FZ_JPX_L2_STRICT to require decoding at (or above) the requested
++ * size. */
++#ifdef FZ_SMALL_DEVICE
++#define FZ_JPX_L2_UPSCALE 1
++#endif
++
++/* Never decode an image finer than this resolution level.  The page is shown
++ * at 50% by default, so decoding at level 2 (1/4 linear) and scaling up keeps
++ * zoom changes cheap: without it 100% re-decodes the whole picture at level 1
++ * (4x the pixels) while 150% stays at level 2, which made 100% an outlier.
++ * Define FZ_JPX_L2_STRICT to let the zoom pick the level. */
++#ifdef FZ_SMALL_DEVICE
++#define FZ_JPX_L2_MAX 2
++#endif
++
+ #if FZ_ENABLE_JPX
+ 
+ static void
+@@ -410,23 +447,48 @@
+ 	}
+ }
+ 
+-static fz_pixmap *
+-jpx_read_image(fz_context *ctx, fz_jpxd *state, const unsigned char *data, size_t size, fz_colorspace *defcs, int onlymeta)
++/* Decode one JPX/JP2 stream.
++ *
++ * factor > 0 asks openjpeg to stop after discarding that many resolution
++ * levels (factor 1 == half size in each dimension, factor 2 == quarter).
++ * This is the standard way to make a large JPEG2000 image fit in a small
++ * amount of memory: the whole image is still decoded, just at a lower
++ * resolution, and the draw code scales the resulting pixmap up.
++ *
++ * Returns JPX_DECODE_OK and stores the image in *out on success, otherwise
++ * returns the stage that failed.
++ */
++enum
++{
++	JPX_DECODE_OK = 0,
++	JPX_DECODE_HEADER_FAIL = 1,
++	JPX_DECODE_IMAGE_FAIL = 2
++};
++
++static int
++jpx_decode_stream(fz_context *ctx, const unsigned char *data, size_t size,
++	fz_colorspace *defcs, int req_w, int req_h, int factor, int onlymeta,
++	opj_image_t **out, int *chosen_factor)
+ {
+-	fz_pixmap *img = NULL;
+ 	opj_dparameters_t params;
+-	opj_codec_t *codec;
+-	opj_image_t *jpx;
+-	opj_stream_t *stream;
++	opj_codec_t *codec = NULL;
++	opj_image_t *jpx = NULL;
++	opj_stream_t *stream = NULL;
+ 	OPJ_CODEC_FORMAT format;
+-	int a, n, k, numcomps;
+-	int w, h;
+ 	stream_block sb;
++	int ret = JPX_DECODE_IMAGE_FAIL;
+ 
+-	fz_var(img);
+-
+-	if (size < 2)
+-		fz_throw(ctx, FZ_ERROR_FORMAT, "not enough data to determine image format");
++	*out = NULL;
++	if (chosen_factor)
++		*chosen_factor = factor;
++
++#ifdef FZ_JPX_TIMING
++#ifdef _WIN32
++	DWORD timingStart = GetTickCount();
++#else
++	clock_t timingStart = clock();
++#endif
++#endif
+ 
+ 	/* Check for SOC marker -- if found we have a bare J2K stream */
+ 	if (data[0] == 0xFF && data[1] == 0x4F)
+@@ -439,16 +501,18 @@
+ 		params.flags |= OPJ_DPARAMETERS_IGNORE_PCLR_CMAP_CDEF_FLAG;
+ 
+ 	codec = opj_create_decompress(format);
++	if (!codec)
++		return JPX_DECODE_IMAGE_FAIL;
++
+ 	opj_set_info_handler(codec, fz_opj_info_callback, ctx);
+ 	opj_set_warning_handler(codec, fz_opj_warning_callback, ctx);
+ 	opj_set_error_handler(codec, fz_opj_error_callback, ctx);
+ 	if (!opj_setup_decoder(codec, &params))
+-	{
+-		opj_destroy_codec(codec);
+-		fz_throw(ctx, FZ_ERROR_LIBRARY, "j2k decode failed");
+-	}
++		goto done;
+ 
+ 	stream = opj_stream_default_create(OPJ_TRUE);
++	if (!stream)
++		goto done;
+ 	sb.data = data;
+ 	sb.pos = 0;
+ 	sb.size = size;
+@@ -460,26 +524,259 @@
+ 	/* Set the length to avoid an assert */
+ 	opj_stream_set_user_data_length(stream, size);
+ 
++#ifdef FZ_JPX_TIMING
++	double _t = JPX_NOW_MS();
++#endif
+ 	if (!opj_read_header(stream, codec, &jpx))
+ 	{
+-		opj_stream_destroy(stream);
+-		opj_destroy_codec(codec);
+-		fz_throw(ctx, FZ_ERROR_LIBRARY, "Failed to read JPX header");
++		ret = JPX_DECODE_HEADER_FAIL;
++		goto done;
+ 	}
++#ifdef FZ_JPX_TIMING
++	fz_warn(ctx, "jpx opj read_header ms=%u", (unsigned)(JPX_NOW_MS() - _t));
++#endif
+ 
+-	if (!onlymeta)
++	/* Pick the least downscaling that (a) is enough for the requested tile
++	 * size and (b) fits the component-buffer memory budget. full=0, half=1,
++	 * quarter=2. A forced factor (FZ_JPX_TEST_FORCE_REDUCE) is a floor. */
+ 	{
+-		if (!opj_decode(codec, stream, jpx))
++		int numcomps = jpx ? jpx->numcomps : 0;
++		int iw = (jpx && numcomps > 0) ? jpx->comps[0].w : 0;
++		int ih = (jpx && numcomps > 0) ? jpx->comps[0].h : 0;
++		size_t required_full =
++			((size_t)numcomps * (size_t)iw * (size_t)ih * 4u);
++		size_t required = required_full;
++		int factor_req = 0;
++		int factor_budget = 0;
++#ifdef FZ_JPX_AUTO
++		if (req_w > 0 && req_h > 0 && numcomps > 0 && iw > 0 && ih > 0)
++		{
++			/* A/B variant: pick the coarsest level whose decoded size still
++			 * covers the display request. */
++			double ratio = (double)iw / (double)req_w;
++			double ratio_y = (double)ih / (double)req_h;
++			if (ratio_y < ratio)
++				ratio = ratio_y;
++			factor_req = (ratio >= 1.0) ? (int)floor(log2(ratio)) : 0;
++			if (factor_req > 4)
++				factor_req = 4;
++			fz_warn(ctx, "jpx pick full=%dx%d disp=%dx%d ratio=%.2f factor=%d",
++				iw, ih, req_w, req_h, ratio, factor_req);
++		}
++#else
++		if (req_w > 0 && req_h > 0 && numcomps > 0 && iw > 0 && ih > 0)
++		{
++			/* Only reduce when the reduced size still covers the
++			 * requested size in both dimensions; never decode below the
++			 * display resolution (the reduced decode is scaled back up to
++			 * the full image size, so decoding finer than that is free of
++			 * extra cost only when the full decode fits the budget). */
++			while (factor_req < 2 &&
++#ifdef FZ_JPX_L2_UPSCALE
++				(iw >> (factor_req + 1)) * 2 >= req_w &&
++				(ih >> (factor_req + 1)) * 2 >= req_h)
++#else
++				(iw >> (factor_req + 1)) >= req_w &&
++				(ih >> (factor_req + 1)) >= req_h)
++#endif
++				++factor_req;
++		}
++#endif
++		while (factor_budget < 2 && required > (size_t)FZ_JPX_MEM_BUDGET)
+ 		{
+-			opj_stream_destroy(stream);
+-			opj_destroy_codec(codec);
+-			opj_image_destroy(jpx);
+-			fz_throw(ctx, FZ_ERROR_LIBRARY, "Failed to decode JPX image");
++			++factor_budget;
++			required /= 4;
+ 		}
++		if (factor < factor_req) factor = factor_req;
++		if (factor < factor_budget) factor = factor_budget;
++		if (factor > 2) factor = 2;
++#ifdef FZ_JPX_FORCE_L2
++		factor = FZ_JPX_FORCE_L2;
++#endif
++#if defined(FZ_JPX_L2_MAX) && !defined(FZ_JPX_AUTO)
++		if (factor < FZ_JPX_L2_MAX)
++			factor = FZ_JPX_L2_MAX;
++#endif
++		if (chosen_factor)
++			*chosen_factor = factor;
++		size_t required_chosen =
++			((size_t)numcomps * (size_t)(iw >> factor) *
++			 (size_t)(ih >> factor) * 4u);
++#ifdef FZ_JPX_TIMING
++		fz_warn(ctx, "jpx size full=%dx%d requested=%dx%d factor=%d "
++			"required=%u full_required=%u budget=%u",
++			iw, ih, req_w, req_h, factor, (unsigned)required_chosen,
++			(unsigned)required_full, (unsigned)FZ_JPX_MEM_BUDGET);
++#endif
++	}
++
++	if (factor > 0)
++	{
++		if (!opj_set_decoded_resolution_factor(codec, (OPJ_UINT32)factor))
++			goto done;
+ 	}
+ 
+-	opj_stream_destroy(stream);
++#ifdef FZ_JPX_TIMING
++	_t = JPX_NOW_MS();
++#endif
++	if (!onlymeta && !opj_decode(codec, stream, jpx))
++		goto done;
++#ifdef FZ_JPX_TIMING
++	fz_warn(ctx, "jpx opj decode ms=%u", (unsigned)(JPX_NOW_MS() - _t));
++#endif
++
++	*out = jpx;
++	jpx = NULL;
++	ret = JPX_DECODE_OK;
++
++done:
++	;
++#ifdef FZ_JPX_TIMING
++#ifdef _WIN32
++	unsigned timingMs = (unsigned)(GetTickCount() - timingStart);
++#else
++	unsigned timingMs =
++		(unsigned)((clock() - timingStart) * 1000 / CLOCKS_PER_SEC);
++#endif
++	/* CE の fz_vsnprintf は %lu を正しく扱わないことがあるため、
++	 * 32bit の差分を %u で出す（診断専用）。 */
++	fz_warn(ctx, "jpx timing factor=%d ok=%d ms=%u", factor,
++		ret == JPX_DECODE_OK ? 1 : 0, timingMs);
++	{
++		extern unsigned fz_cmyk_lut_hits, fz_cmyk_icc_hits;
++		fz_warn(ctx, "image convert via lut=%u lcms=%u", fz_cmyk_lut_hits, fz_cmyk_icc_hits);
++	}
++#endif
++	if (jpx)
++		opj_image_destroy(jpx);
++	if (stream)
++		opj_stream_destroy(stream);
+ 	opj_destroy_codec(codec);
++	return ret;
++}
++
++/* Optional test hook: force decoding at a reduced resolution to exercise the
++ * memory-constrained code path on a machine that has plenty of memory. */
++#ifndef FZ_JPX_TEST_FORCE_REDUCE
++#define FZ_JPX_TEST_FORCE_REDUCE 0
++#endif
++
++/* Fast upscale for a reduced resolution JPX decode.  The caller expects a
++ * pixmap of the full image size (image.c keys the tile geometry on
++ * image->w/h), but the extra detail a full decode would give is not there.
++ * Nearest neighbour replication is memory bandwidth bound and much cheaper
++ * than the general filter in fz_scale_pixmap on ARMv4T.
++ * Define FZ_JPX_BILINEAR_UPSCALE to use fz_scale_pixmap instead. */
++static fz_pixmap *
++jpx_upscale_fast(fz_context *ctx, fz_pixmap *src, int w, int h)
++{
++#ifdef FZ_JPX_BILINEAR_UPSCALE
++	return fz_scale_pixmap(ctx, src, src->x, src->y, w, h, NULL);
++#else
++	fz_pixmap *dst = fz_new_pixmap(ctx, src->colorspace, w, h, src->seps, src->alpha);
++	int x, y, n = src->n;
++	unsigned char *dp = dst->samples;
++
++	dst->x = src->x;
++	dst->y = src->y;
++	for (y = 0; y < h; y++)
++	{
++		const unsigned char *sp = src->samples + (size_t)((int)((int64_t)y * src->h / h)) * src->stride;
++		for (x = 0; x < w; x++)
++		{
++			const unsigned char *sx = sp + (size_t)((int)((int64_t)x * src->w / w)) * n;
++			unsigned char *dx = dp + (size_t)x * n;
++			int k;
++			for (k = 0; k < n; k++)
++				dx[k] = sx[k];
++		}
++		dp += dst->stride;
++	}
++	if (src->flags & FZ_PIXMAP_FLAG_INTERPOLATE)
++		dst->flags |= FZ_PIXMAP_FLAG_INTERPOLATE;
++	return dst;
++#endif
++}
++
++static fz_pixmap *
++jpx_read_image(fz_context *ctx, fz_jpxd *state, const unsigned char *data, size_t size,
++	fz_colorspace *defcs, int req_w, int req_h, int onlymeta, int *factor_out)
++{
++	fz_pixmap *img = NULL;
++	opj_image_t *jpx = NULL;
++	int a, n, k, numcomps;
++	int factor, factor_used = 0;
++	int used_factor = 0;
++	int rc;
++	int w, h;
++	int dec_w, dec_h;
++
++	fz_var(img);
++
++	if (size < 2)
++		fz_throw(ctx, FZ_ERROR_FORMAT, "not enough data to determine image format");
++
++	factor = FZ_JPX_TEST_FORCE_REDUCE;
++	if (factor_out)
++		*factor_out = 0;
++	rc = jpx_decode_stream(ctx, data, size, defcs, req_w, req_h, factor, onlymeta,
++		&jpx, &used_factor);
++	factor_used = used_factor;
++
++	/* If a full resolution decode fails (typically because openjpeg cannot
++	 * allocate the int32 component buffers, e.g. on a 32/64 MB WinCE
++	 * device), retry with fewer resolution levels. The image is then
++	 * decoded at 1/2 or 1/4 scale, which needs 4x/16x less memory, and
++	 * MuPDF scales the pixmap up when drawing. */
++#ifndef FZ_JPX_DISABLE_FALLBACK
++	if (rc == JPX_DECODE_IMAGE_FAIL && !onlymeta)
++	{
++		fz_warn(ctx, "JPX decode failed at full resolution; retrying at reduced resolution");
++		for (factor = 1; factor <= 2; ++factor)
++		{
++			rc = jpx_decode_stream(ctx, data, size, defcs, req_w, req_h, factor,
++				onlymeta, &jpx, &used_factor);
++			factor_used = used_factor;
++			if (rc != JPX_DECODE_IMAGE_FAIL)
++				break;
++		}
++	}
++#endif
++
++	if (rc == JPX_DECODE_HEADER_FAIL)
++		fz_throw(ctx, FZ_ERROR_LIBRARY, "Failed to read JPX header");
++	if (rc != JPX_DECODE_OK)
++		fz_throw(ctx, FZ_ERROR_LIBRARY, "Failed to decode JPX image");
++
++#if defined(FZ_JPX_TIMING) && defined(FZ_OPJ_DWT_TIMING)
++	{
++		extern double fz_opj_t1_ms, fz_opj_mct_ms;
++		extern unsigned long fz_opj_t1_calls, fz_opj_mct_calls;
++		extern double fz_opj_dwt_ms;
++		extern unsigned long fz_opj_dwt_calls;
++		fz_warn(ctx, "jpx dwt calls=%u us=%u",
++			(unsigned)fz_opj_dwt_calls, (unsigned)(fz_opj_dwt_ms * 1000.0 + 0.5));
++		{
++			extern double fz_opj_tcd_ms;
++			extern unsigned long fz_opj_tcd_tiles;
++			fz_warn(ctx, "jpx tcd tiles=%u us=%u", (unsigned)fz_opj_tcd_tiles,
++				(unsigned)(fz_opj_tcd_ms * 1000.0 + 0.5));
++			fz_opj_tcd_ms = 0.0; fz_opj_tcd_tiles = 0;
++		}
++		fz_warn(ctx, "jpx t1 calls=%u us=%u mct calls=%u us=%u",
++			(unsigned)fz_opj_t1_calls, (unsigned)(fz_opj_t1_ms * 1000.0 + 0.5),
++			(unsigned)fz_opj_mct_calls, (unsigned)(fz_opj_mct_ms * 1000.0 + 0.5));
++		fz_opj_t1_ms = 0.0; fz_opj_t1_calls = 0;
++		fz_opj_mct_ms = 0.0; fz_opj_mct_calls = 0;
++		fz_opj_dwt_ms = 0.0;
++		fz_opj_dwt_calls = 0;
++	}
++#endif
++
++	/* Keep factor_used as reported by jpx_decode_stream(): the requested
++	 * factor is only a floor, the budget may have forced a coarser decode.
++	 * (0002 used to overwrite it with the requested value here, which made
++	 * the caller believe no subsampling had happened.) */
+ 
+ 	/* jpx should never be NULL here, but check anyway */
+ 	if (!jpx)
+@@ -546,6 +843,19 @@
+ 
+ 	w = state->width = jpx->x1 - jpx->x0;
+ 	h = state->height = jpx->y1 - jpx->y0;
++	dec_w = w;
++	dec_h = h;
++	if (numcomps > 0 && jpx->comps[0].w > 0 && jpx->comps[0].h > 0 &&
++		((int)jpx->comps[0].w != w || (int)jpx->comps[0].h != h))
++	{
++		/* A reduced resolution decode leaves image->x0/x1 at the full
++		 * size but returns smaller components.  The pixmap handed back to
++		 * MuPDF must still have the *full* image dimensions (image.c keys
++		 * the tile geometry on image->w/h); decode into the small pixmap
++		 * and scale it up below. */
++		dec_w = (int)jpx->comps[0].w;
++		dec_h = (int)jpx->comps[0].h;
++	}
+ 	state->xres = 72; /* openjpeg does not read the JPEG 2000 resc box */
+ 	state->yres = 72; /* openjpeg does not read the JPEG 2000 resc box */
+ 
+@@ -618,14 +928,51 @@
+ 	fz_try(ctx)
+ 	{
+ 		a = !!a; /* ignore any superfluous alpha channels */
+-		img = fz_new_pixmap(ctx, state->cs, w, h, NULL, a);
++#ifdef FZ_JPX_TIMING
++		{
++			double _t = JPX_NOW_MS();
++			img = fz_new_pixmap(ctx, state->cs, dec_w, dec_h, NULL, a);
++			fz_warn(ctx, "jpx pixmap alloc %dx%d n=%d ms=%u", dec_w, dec_h, img->n,
++				(unsigned)(JPX_NOW_MS() - _t));
++			_t = JPX_NOW_MS();
++			fz_clear_pixmap_with_value(ctx, img, 0);
++			fz_warn(ctx, "jpx clear ms=%u", (unsigned)(JPX_NOW_MS() - _t));
++			_t = JPX_NOW_MS();
++#ifdef FZ_JPX_SKIP_COPY
++			/* experiment: skip the int32 -> byte copy */
++#else
++			copy_jpx_to_pixmap(ctx, img, jpx);
++#endif
++			fz_warn(ctx, "jpx copy ms=%u", (unsigned)(JPX_NOW_MS() - _t));
++		}
++#else
++		img = fz_new_pixmap(ctx, state->cs, dec_w, dec_h, NULL, a);
+ 		fz_clear_pixmap_with_value(ctx, img, 0);
+ 		copy_jpx_to_pixmap(ctx, img, jpx);
++#endif
+ 
+ 		if (jpx->color_space == OPJ_CLRSPC_SYCC && n == 3 && a == 0)
+ 			jpx_ycc_to_rgb(ctx, img, 1, 1);
+ 		if (a)
+ 			fz_premultiply_pixmap(ctx, img);
++
++#ifdef FZ_JPX_SCALE_UP
++		if (dec_w != w || dec_h != h)
++		{
++#ifdef FZ_JPX_TIMING
++			clock_t upStart = clock();
++#endif
++			fz_pixmap *up = jpx_upscale_fast(ctx, img, w, h);
++			if (!up)
++				fz_throw(ctx, FZ_ERROR_LIMIT, "cannot upscale reduced JPX decode");
++			fz_drop_pixmap(ctx, img);
++			img = up;
++#ifdef FZ_JPX_TIMING
++			fz_warn(ctx, "jpx upscale %dx%d -> %dx%d ms=%u", dec_w, dec_h,
++				w, h, (unsigned)((clock() - upStart) * 1000 / CLOCKS_PER_SEC));
++#endif
++		}
++#endif
+ 	}
+ 	fz_always(ctx)
+ 	{
+@@ -638,19 +985,51 @@
+ 		fz_rethrow(ctx);
+ 	}
+ 
++	if (factor_out)
++		*factor_out = factor_used;
+ 	return img;
+ }
+ 
+ fz_pixmap *
+-fz_load_jpx(fz_context *ctx, const unsigned char *data, size_t size, fz_colorspace *defcs)
++fz_load_jpx_w2(fz_context *ctx, const unsigned char *data, size_t size,
++	int w, int h, fz_colorspace *defcs, int *factor_used)
++{
++	fz_jpxd state = { 0 };
++	fz_pixmap *pix = NULL;
++
++	fz_try(ctx)
++	{
++		fz_opj_lock(ctx);
++		pix = jpx_read_image(ctx, &state, data, size, defcs, w, h, 0, factor_used);
++	}
++	fz_always(ctx)
++		fz_opj_unlock(ctx);
++	fz_catch(ctx)
++		fz_rethrow(ctx);
++
++	return pix;
++}
++
++fz_pixmap *
++fz_load_jpx_w(fz_context *ctx, const unsigned char *data, size_t size,
++	int w, int h, fz_colorspace *defcs)
+ {
+ 	fz_jpxd state = { 0 };
+ 	fz_pixmap *pix = NULL;
+ 
++#ifdef FZ_JPX_NO_DRAW
++	/* Diagnostic only: skip JPX decoding/drawing and return a 1x1 tile.
++	 * This measures the page's non-image drawing cost. */
++	(void)data; (void)size; (void)w; (void)h;
++	pix = fz_new_pixmap(ctx, defcs ? defcs : fz_device_rgb(ctx), 1, 1, NULL, 0);
++	fz_clear_pixmap_with_value(ctx, pix, 255);
++	return pix;
++#endif
++
+ 	fz_try(ctx)
+ 	{
+ 		fz_opj_lock(ctx);
+-		pix = jpx_read_image(ctx, &state, data, size, defcs, 0);
++		pix = jpx_read_image(ctx, &state, data, size, defcs, w, h, 0, NULL);
+ 	}
+ 	fz_always(ctx)
+ 		fz_opj_unlock(ctx);
+@@ -660,6 +1039,12 @@
+ 	return pix;
+ }
+ 
++fz_pixmap *
++fz_load_jpx(fz_context *ctx, const unsigned char *data, size_t size, fz_colorspace *defcs)
++{
++	return fz_load_jpx_w(ctx, data, size, 0, 0, defcs);
++}
++
+ void
+ fz_load_jpx_info(fz_context *ctx, const unsigned char *data, size_t size, int *wp, int *hp, int *xresp, int *yresp, fz_colorspace **cspacep, fz_colorspace *defcs)
+ {
+@@ -668,7 +1053,7 @@
+ 	fz_try(ctx)
+ 	{
+ 		fz_opj_lock(ctx);
+-		jpx_read_image(ctx, &state, data, size, defcs, 1);
++		jpx_read_image(ctx, &state, data, size, defcs, 0, 0, 1, NULL);
+ 	}
+ 	fz_always(ctx)
+ 		fz_opj_unlock(ctx);
+@@ -685,11 +1070,19 @@
+ #else /* FZ_ENABLE_JPX */
+ 
+ fz_pixmap *
+-fz_load_jpx(fz_context *ctx, const unsigned char *data, size_t size, fz_colorspace *defcs)
++fz_load_jpx_w(fz_context *ctx, const unsigned char *data, size_t size,
++	int w, int h, fz_colorspace *defcs)
+ {
++	(void)data; (void)size; (void)w; (void)h; (void)defcs;
+ 	fz_throw(ctx, FZ_ERROR_UNSUPPORTED, "JPX support disabled");
+ }
+ 
++fz_pixmap *
++fz_load_jpx(fz_context *ctx, const unsigned char *data, size_t size, fz_colorspace *defcs)
++{
++	return fz_load_jpx_w(ctx, data, size, 0, 0, defcs);
++}
++
+ void
+ fz_load_jpx_info(fz_context *ctx, const unsigned char *data, size_t size, int *wp, int *hp, int *xresp, int *yresp, fz_colorspace **cspacep)
+ {

@@ -1,0 +1,64 @@
+--- a/source/fitz/random.c
++++ b/source/fitz/random.c
+@@ -25,7 +25,7 @@
+ #include <string.h>
+ 
+ #ifdef _WIN32
+-#include <windows.h> // for GetSystemTime and CryptGenRandom
++#include <windows.h> // for GetTickCount, QueryPerformanceCounter, GetCurrentProcessId
+ #else
+ #include <sys/time.h> // for gettimeofday()
+ #include <stdlib.h> // for srandom(), random(), arc4random_buf()
+@@ -49,15 +49,34 @@
+ 		fz_pack_uint32_le(s + i, rand());
+ }
+ 
+-static int getentropy_win32(unsigned char *entropy, size_t len)
++/* WinCE 6 Embedded Core builds have no CryptoAPI in COREDLL, and
++ * a missing import makes the loader reject the executable before main().  The
++ * entropy here only seeds the ChaCha20 stream used for hash salts and ids, so
++ * a mix of timing, process id and addresses fed through a xorshift generator
++ * is sufficient and has no external dependencies. */
++static void getentropy_win32(unsigned char *entropy, size_t len)
+ {
+-	HCRYPTPROV prov;
+-	BOOL ok;
+-	if (!CryptAcquireContextA(&prov, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT))
+-		return 1;
+-	ok = CryptGenRandom(prov, (DWORD)len, entropy);
+-	CryptReleaseContext(prov, 0);
+-	return !ok;
++	uint64_t state;
++	LARGE_INTEGER freq, now;
++	size_t i;
++
++	state = (uint64_t)GetTickCount();
++	state ^= ((uint64_t)GetCurrentProcessId() << 32);
++	if (QueryPerformanceCounter(&now) && QueryPerformanceFrequency(&freq) && freq.QuadPart)
++		state ^= ((uint64_t)now.QuadPart * 0x9E3779B97F4A7C15ULL);
++	state ^= (uint64_t)(uintptr_t)entropy;
++	state ^= (uint64_t)(uintptr_t)&now << 17;
++	if (state == 0)
++		state = 0x9E3779B97F4A7C15ULL;
++
++	for (i = 0; i < len; i++)
++	{
++		/* xorshift64* */
++		state ^= state >> 12;
++		state ^= state << 25;
++		state ^= state >> 27;
++		entropy[i] = (unsigned char)((state * 0x2545F4914F6CDD1DULL) >> 56);
++	}
+ }
+ 
+ #else
+@@ -86,8 +105,7 @@
+ 		unsigned char entropy[44];
+ 
+ #if defined(_WIN32)
+-		if (getentropy_win32(entropy, sizeof entropy))
+-			getentropy_fallback(entropy, sizeof entropy);
++		getentropy_win32(entropy, sizeof entropy);
+ #elif defined(EMSCRIPTEN)
+ 		// __wasi_random_get is not yet widely supported, so we can't call getentropy
+ 		getentropy_fallback(entropy, sizeof entropy);

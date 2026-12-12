@@ -1,0 +1,203 @@
+--- a/source/pdf/pdf-run.c
++++ b/source/pdf/pdf-run.c
+@@ -1,3 +1,16 @@
++#ifdef FZ_JPX_TIMING
++#include "../fitz/fz-timing.h"
++#endif
++
++/* The contents display-list cache is off by default: running the content
++ * straight into the device is faster on ARMv4T than building a display list
++ * first (CE: -1.3 s per full page).  Define FZ_PDF_CONTENTS_CACHE to restore
++ * the cached display list. */
++/* Small-device builds skip the contents display list, but FZ_PDF_CONTENTS_CACHE
++ * forces the cached path back (used to compare the two rendering routes). */
++#if defined(FZ_SMALL_DEVICE) && !defined(FZ_PDF_NO_CONTENTS_CACHE) && !defined(FZ_PDF_CONTENTS_CACHE)
++#define FZ_PDF_NO_CONTENTS_CACHE 1
++#endif
+ // Copyright (C) 2004-2026 Artifex Software, Inc.
+ //
+ // This file is part of MuPDF.
+@@ -184,7 +197,16 @@
+ 		}
+ 
+ 		proc = pdf_new_run_processor(ctx, page->doc, dev, ctm, struct_parent_num, usage, NULL, default_cs, cookie, NULL, NULL);
++#ifdef FZ_JPX_TIMING
++		{
++			extern double fz_interp_parse_ms;
++			double _p0 = FZ_NOW_MS();
++			pdf_process_contents(ctx, proc, doc, resources, contents, cookie, NULL);
++			fz_interp_parse_ms += FZ_NOW_MS() - _p0;
++		}
++#else
+ 		pdf_process_contents(ctx, proc, doc, resources, contents, cookie, NULL);
++#endif
+ 		pdf_close_processor(ctx, proc);
+ 
+ 		if (cropbox.x0 > mediabox.x0 || cropbox.x1 < mediabox.x1 || cropbox.y0 > mediabox.y0 || cropbox.y1 < mediabox.y1)
+@@ -210,18 +232,144 @@
+ 	}
+ }
+ 
++/* Band or tile based renderers run the same page many times with the same
++ * content stream but different clip rectangles.  Each run otherwise re-opens,
++ * re-decrypts and re-parses the whole content stream (and re-resolves every
++ * resource), which dominates the profile for image heavy pages.  Record the
++ * page contents into a display list once and replay it: the display list
++ * stores device space call lists, so replaying it with the same matrix issues
++ * exactly the same device calls as a direct run. */
++static int
++pdf_contents_dl_usage_id(const char *usage)
++{
++	if (usage == NULL)
++		return 1;
++	if (!strcmp(usage, "View"))
++		return 1;
++	if (!strcmp(usage, "Print"))
++		return 2;
++	return 0;
++}
++
++static void
++pdf_build_page_contents_dl(fz_context *ctx, pdf_document *doc, pdf_page *page, const char *usage, int uid)
++{
++	fz_display_list *dl = NULL;
++	fz_device *dev = NULL;
++
++	fz_var(dl);
++	fz_var(dev);
++
++	fz_try(ctx)
++	{
++		dl = fz_new_display_list(ctx, pdf_bound_page(ctx, page, FZ_CROP_BOX));
++		dev = fz_new_list_device(ctx, dl);
++		page->contents_dl_building = 1;
++		pdf_run_page_contents_with_usage_imp(ctx, doc, page, dev, fz_identity, usage, NULL);
++		fz_close_device(ctx, dev);
++		page->contents_dl = dl;
++		page->contents_dl_usage = uid;
++		dl = NULL;
++	}
++	fz_always(ctx)
++	{
++		page->contents_dl_building = 0;
++		fz_drop_device(ctx, dev);
++	}
++	fz_catch(ctx)
++	{
++		fz_drop_display_list(ctx, dl);
++		fz_rethrow(ctx);
++	}
++}
++
++static void
++pdf_run_page_contents_cached(fz_context *ctx, pdf_document *doc, pdf_page *page, fz_device *dev, fz_matrix ctm, const char *usage, int uid, fz_cookie *cookie)
++{
++	if (uid > 0 && page->contents_dl_usage >= 0)
++	{
++		if (page->contents_dl == NULL || page->contents_dl_usage != uid)
++		{
++#ifdef FZ_JPX_TIMING
++			double _bt = FZ_NOW_MS();
++			int _built = 1;
++#endif
++			fz_drop_display_list(ctx, page->contents_dl);
++			page->contents_dl = NULL;
++			page->contents_dl_usage = 0;
++			fz_try(ctx)
++			{
++#ifdef FZ_JPX_TIMING
++				double _b0 = FZ_NOW_MS();
++				pdf_build_page_contents_dl(ctx, doc, page, usage, uid);
++				fz_warn(ctx, "contents build dl ms=%u", (unsigned)(FZ_NOW_MS() - _b0));
++#else
++				pdf_build_page_contents_dl(ctx, doc, page, usage, uid);
++#endif
++			}
++			fz_catch(ctx)
++			{
++				/* Low memory (WinCE): report and fall back to a direct
++				 * run instead of failing the page. */
++				fz_report_error(ctx);
++				page->contents_dl_usage = -1;
++			}
++		}
++		if (page->contents_dl)
++		{
++#ifdef FZ_JPX_TIMING
++			double _bt = FZ_NOW_MS();
++			fz_run_display_list(ctx, page->contents_dl, dev, ctm, fz_infinite_rect, cookie);
++			fz_warn(ctx, "contents replay ms=%u", (unsigned)(FZ_NOW_MS() - _bt));
++#else
++			fz_run_display_list(ctx, page->contents_dl, dev, ctm, fz_infinite_rect, cookie);
++#endif
++			return;
++		}
++	}
++	pdf_run_page_contents_with_usage_imp(ctx, doc, page, dev, ctm, usage, cookie);
++}
++
+ void pdf_run_page_contents_with_usage(fz_context *ctx, pdf_page *page, fz_device *dev, fz_matrix ctm, const char *usage, fz_cookie *cookie)
+ {
+ 	pdf_document *doc = page->doc;
+ 	int nocache;
++	int uid = 0;
+ 
+ 	nocache = !!(dev->hints & FZ_NO_CACHE);
+ 	if (nocache)
+ 		pdf_mark_xref(ctx, doc);
+ 
++	/* Replay a cached display list when the same page is run repeatedly.
++	 * Caching is skipped when the caller asked for an uncached run, when we
++	 * are building the display list itself, or when the page is incomplete.
++	 * Define FZ_PDF_NO_CONTENTS_CACHE to disable the cache entirely (A/B
++	 * build variant). */
++#ifndef FZ_PDF_NO_CONTENTS_CACHE
++	if (!nocache && !page->contents_dl_building && !page->super.incomplete)
++		uid = pdf_contents_dl_usage_id(usage);
++#else
++	(void)uid;
++#endif
++
+ 	fz_try(ctx)
+ 	{
+-		pdf_run_page_contents_with_usage_imp(ctx, doc, page, dev, ctm, usage, cookie);
++#ifdef FZ_JPX_TIMING
++		double c_t0 = FZ_NOW_MS();
++		{
++			extern double fz_interp_parse_ms;
++			fz_interp_parse_ms = 0;
++		}
++		pdf_run_page_contents_cached(ctx, doc, page, dev, ctm, usage, uid, cookie);
++		{
++			extern double fz_interp_parse_ms;
++			fz_warn(ctx, "pdf contents ms=%u cached=%d interp parse=%u ms",
++				(unsigned)(FZ_NOW_MS() - c_t0), uid > 0,
++				(unsigned)fz_interp_parse_ms);
++		}
++#else
++		pdf_run_page_contents_cached(ctx, doc, page, dev, ctm, usage, uid, cookie);
++#endif
+ 	}
+ 	fz_always(ctx)
+ 	{
+@@ -392,13 +540,19 @@
+ 	pdf_document *doc = page->doc;
+ 	int nocache = !!(dev->hints & FZ_NO_CACHE);
+ 
++	int uid = 0;
++
+ 	pdf_update_page(ctx, page);
+ 
+ 	if (nocache)
+ 		pdf_mark_xref(ctx, doc);
++#ifndef FZ_PDF_NO_CONTENTS_CACHE
++	if (!nocache && !page->contents_dl_building && !page->super.incomplete)
++		uid = pdf_contents_dl_usage_id(usage);
++#endif
+ 	fz_try(ctx)
+ 	{
+-		pdf_run_page_contents_with_usage_imp(ctx, doc, page, dev, ctm, usage, cookie);
++		pdf_run_page_contents_cached(ctx, doc, page, dev, ctm, usage, uid, cookie);
+ 		pdf_run_page_annots_with_usage_imp(ctx, doc, page, dev, ctm, usage, cookie);
+ 		pdf_run_page_widgets_with_usage_imp(ctx, doc, page, dev, ctm, usage, cookie);
+ 	}

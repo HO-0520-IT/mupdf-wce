@@ -30,6 +30,18 @@
 
 #include <string.h>
 #include <assert.h>
+
+#ifdef FZ_JPX_TIMING
+#include "fz-timing.h"
+/* Per page (per device close) breakdown of the drawing cost. */
+static unsigned fz_dbg_image_ms, fz_dbg_text_ms, fz_dbg_path_ms, fz_dbg_group_ms;
+static unsigned fz_dbg_imgdecode_ms, fz_dbg_imgpaint_ms, fz_dbg_groupblend_ms;
+static unsigned fz_dbg_clip_ms, fz_dbg_stroke_ms, fz_dbg_mask_ms;
+static unsigned fz_dbg_n_clip, fz_dbg_n_stroke, fz_dbg_n_mask;
+static unsigned fz_dbg_n_image, fz_dbg_n_text, fz_dbg_n_path, fz_dbg_n_group;
+#define FZ_DBG_T0 double _dbg_t0 = FZ_NOW_MS()
+#define FZ_DBG_ADD(ms, n) do { (ms) += (unsigned)((unsigned)(FZ_NOW_MS() - _dbg_t0)); (n)++; } while (0)
+#endif
 #include <math.h>
 #include <float.h>
 
@@ -760,8 +772,25 @@ fz_draw_fill_path_aux(fz_context *ctx, fz_device *devp, const fz_path *path, int
 		fz_knockout_end(ctx, dev);
 }
 
+static void fz_draw_fill_path_impl(fz_context *ctx, fz_device *devp, const fz_path *path,
+	int even_odd, fz_matrix in_ctm, fz_colorspace *colorspace, const float *color,
+	float alpha, fz_color_params color_params);
+
 static void
 fz_draw_fill_path(fz_context *ctx, fz_device *devp, const fz_path *path, int even_odd, fz_matrix in_ctm,
+	fz_colorspace *colorspace, const float *color, float alpha, fz_color_params color_params)
+{
+#ifdef FZ_JPX_TIMING
+	FZ_DBG_T0;
+	fz_draw_fill_path_impl(ctx, devp, path, even_odd, in_ctm, colorspace, color, alpha, color_params);
+	FZ_DBG_ADD(fz_dbg_path_ms, fz_dbg_n_path);
+#else
+	fz_draw_fill_path_impl(ctx, devp, path, even_odd, in_ctm, colorspace, color, alpha, color_params);
+#endif
+}
+
+static void
+fz_draw_fill_path_impl(fz_context *ctx, fz_device *devp, const fz_path *path, int even_odd, fz_matrix in_ctm,
 	fz_colorspace *colorspace_in, const float *color, float alpha, fz_color_params color_params)
 {
 	assert((color_params.ri & FZ_RI_IN_SOFTMASK) == 0);
@@ -856,8 +885,25 @@ fz_draw_stroke_path_aux(fz_context *ctx, fz_device *devp, const fz_path *path, c
 		fz_knockout_end(ctx, dev);
 }
 
+static void fz_draw_stroke_path_impl(fz_context *ctx, fz_device *devp, const fz_path *path,
+	const fz_stroke_state *stroke, fz_matrix in_ctm, fz_colorspace *colorspace,
+	const float *color, float alpha, fz_color_params color_params);
+
 static void
 fz_draw_stroke_path(fz_context *ctx, fz_device *devp, const fz_path *path, const fz_stroke_state *stroke, fz_matrix in_ctm,
+	fz_colorspace *colorspace, const float *color, float alpha, fz_color_params color_params)
+{
+#ifdef FZ_JPX_TIMING
+	FZ_DBG_T0;
+	fz_draw_stroke_path_impl(ctx, devp, path, stroke, in_ctm, colorspace, color, alpha, color_params);
+	FZ_DBG_ADD(fz_dbg_path_ms, fz_dbg_n_path);
+#else
+	fz_draw_stroke_path_impl(ctx, devp, path, stroke, in_ctm, colorspace, color, alpha, color_params);
+#endif
+}
+
+static void
+fz_draw_stroke_path_impl(fz_context *ctx, fz_device *devp, const fz_path *path, const fz_stroke_state *stroke, fz_matrix in_ctm,
 	fz_colorspace *colorspace_in, const float *color, float alpha, fz_color_params color_params)
 {
 	assert((color_params.ri & FZ_RI_IN_SOFTMASK) == 0);
@@ -867,6 +913,7 @@ fz_draw_stroke_path(fz_context *ctx, fz_device *devp, const fz_path *path, const
 static void
 fz_draw_clip_path(fz_context *ctx, fz_device *devp, const fz_path *path, int even_odd, fz_matrix in_ctm, fz_rect scissor)
 {
+
 	fz_draw_device *dev = (fz_draw_device*)devp;
 	fz_matrix ctm = fz_concat(in_ctm, dev->transform);
 	fz_rasterizer *rast = dev->rast;
@@ -1069,8 +1116,25 @@ draw_glyph(unsigned char *colorbv, fz_pixmap *dst, fz_glyph *glyph,
 	}
 }
 
+static void fz_draw_fill_text_impl(fz_context *ctx, fz_device *devp, const fz_text *text,
+	fz_matrix in_ctm, fz_colorspace *colorspace_in, const float *color, float alpha,
+	fz_color_params color_params);
+
 static void
 fz_draw_fill_text(fz_context *ctx, fz_device *devp, const fz_text *text, fz_matrix in_ctm,
+	fz_colorspace *colorspace_in, const float *color, float alpha, fz_color_params color_params)
+{
+#ifdef FZ_JPX_TIMING
+	FZ_DBG_T0;
+	fz_draw_fill_text_impl(ctx, devp, text, in_ctm, colorspace_in, color, alpha, color_params);
+	FZ_DBG_ADD(fz_dbg_text_ms, fz_dbg_n_text);
+#else
+	fz_draw_fill_text_impl(ctx, devp, text, in_ctm, colorspace_in, color, alpha, color_params);
+#endif
+}
+
+static void
+fz_draw_fill_text_impl(fz_context *ctx, fz_device *devp, const fz_text *text, fz_matrix in_ctm,
 	fz_colorspace *colorspace_in, const float *color, float alpha, fz_color_params color_params)
 {
 	fz_draw_device *dev = (fz_draw_device*)devp;
@@ -1535,6 +1599,17 @@ fz_draw_ignore_text(fz_context *ctx, fz_device *dev, const fz_text *text, fz_mat
 static void
 fz_draw_fill_shade(fz_context *ctx, fz_device *devp, fz_shade *shade, fz_matrix in_ctm, float alpha, fz_color_params color_params)
 {
+#ifdef FZ_JPX_TIMING
+	double shade_t0 = FZ_NOW_MS();
+	{
+		fz_draw_device *sdev = (fz_draw_device*)devp;
+		fz_matrix sm = fz_concat(in_ctm, sdev->transform);
+		fz_rect sb = fz_bound_shade(ctx, shade, sm);
+		fz_warn(ctx, "shade begin bbox=%.0f,%.0f,%.0f,%.0f type=%d cs=%s fn=%d",
+			sb.x0, sb.y0, sb.x1, sb.y1, shade->type,
+			shade->colorspace ? shade->colorspace->name : "?", shade->function ? 1 : 0);
+	}
+#endif
 	fz_draw_device *dev = (fz_draw_device*)devp;
 	fz_matrix ctm = fz_concat(in_ctm, dev->transform);
 	fz_irect bbox, scissor;
@@ -1708,6 +1783,10 @@ fz_draw_fill_shade(fz_context *ctx, fz_device *devp, fz_shade *shade, fz_matrix 
 		if (group_alpha != state[0].group_alpha) fz_drop_pixmap(ctx, group_alpha);
 		fz_rethrow(ctx);
 	}
+
+#ifdef FZ_JPX_TIMING
+	fz_warn(ctx, "shade end ms=%u", (unsigned)(FZ_NOW_MS() - shade_t0));
+#endif
 }
 
 static fz_pixmap *
@@ -1777,6 +1856,129 @@ fz_default_image_scale(void *arg, int dst_w, int dst_h, int src_w, int src_h)
 	return dst_w < src_w && dst_h < src_h;
 }
 
+/* Cache of colour converted image tiles, keyed on the source tile, the
+ * destination colourspace and the colour params.  Band based renderers run
+ * the page once per band: the decoded tile is reused from the image store,
+ * but the (expensive, lcms based) CMYK->RGB conversion was repeated for
+ * every band.  The cache keeps the converted pixmap in the store; entries
+ * are dropped normally when the store is scavenged.
+ */
+typedef struct fz_convert_key_s
+{
+	int refs;
+	const fz_pixmap *src;
+	fz_colorspace *ds;
+	int op, opm, ri, bp;
+} fz_convert_key;
+
+static int fz_convert_make_hash(fz_context *ctx, fz_store_hash *hash, void *key_)
+{
+	fz_convert_key *key = (fz_convert_key *)key_;
+	(void)ctx;
+	hash->u.pir.ptr = (void *)key->src;
+	hash->u.pir.i = (int)(intptr_t)key->ds;
+	hash->u.pir.r.x0 = key->op;
+	hash->u.pir.r.y0 = key->opm;
+	hash->u.pir.r.x1 = key->ri;
+	hash->u.pir.r.y1 = key->bp;
+	return 1;
+}
+
+static void *fz_keep_convert_key(fz_context *ctx, void *key_)
+{
+	fz_convert_key *key = (fz_convert_key *)key_;
+	return fz_keep_imp(ctx, key, &key->refs);
+}
+
+static void fz_drop_convert_key(fz_context *ctx, void *key_)
+{
+	fz_convert_key *key = (fz_convert_key *)key_;
+	if (fz_drop_imp(ctx, key, &key->refs))
+	{
+		fz_drop_pixmap(ctx, (fz_pixmap *)key->src);
+		fz_drop_colorspace(ctx, key->ds);
+		fz_free(ctx, key);
+	}
+}
+
+static int fz_cmp_convert_key(fz_context *ctx, void *k0_, void *k1_)
+{
+	fz_convert_key *k0 = (fz_convert_key *)k0_;
+	fz_convert_key *k1 = (fz_convert_key *)k1_;
+	(void)ctx;
+	return k0->src == k1->src && k0->ds == k1->ds &&
+		k0->op == k1->op && k0->opm == k1->opm &&
+		k0->ri == k1->ri && k0->bp == k1->bp;
+}
+
+static void fz_format_convert_key(fz_context *ctx, char *s, size_t n, void *key_)
+{
+	fz_convert_key *key = (fz_convert_key *)key_;
+	(void)ctx;
+	fz_snprintf(s, n, "(convert %d x %d)", key->src->w, key->src->h);
+}
+
+static const fz_store_type fz_convert_store_type =
+{
+	"convert",
+	fz_convert_make_hash,
+	fz_keep_convert_key,
+	fz_drop_convert_key,
+	fz_cmp_convert_key,
+	fz_format_convert_key,
+	NULL
+};
+
+#ifdef FZ_CONVERT_CACHE
+static fz_pixmap *
+convert_pixmap_cached(fz_context *ctx, fz_pixmap *pixmap, fz_colorspace *model,
+	fz_default_colorspaces *default_cs, fz_color_params color_params)
+{
+	fz_convert_key *key = NULL;
+	fz_pixmap *converted = NULL;
+
+	/* Only large images are worth caching (a banded page decodes once and
+	 * converts the same tile for every band). */
+	if (pixmap->colorspace == NULL || (size_t)pixmap->w * pixmap->h < 65536)
+		return fz_convert_pixmap(ctx, pixmap, model, NULL, default_cs, color_params, 1);
+
+	fz_var(key);
+	fz_var(converted);
+
+	fz_try(ctx)
+	{
+		key = fz_malloc_struct(ctx, fz_convert_key);
+		key->refs = 1;
+		key->src = fz_keep_pixmap(ctx, pixmap);
+		key->ds = fz_keep_colorspace(ctx, model);
+		key->op = color_params.op;
+		key->opm = color_params.opm;
+		key->ri = color_params.ri;
+		key->bp = color_params.bp;
+
+		converted = fz_find_item(ctx, fz_drop_pixmap_imp, key, &fz_convert_store_type);
+		if (!converted)
+		{
+			converted = fz_convert_pixmap(ctx, pixmap, model, NULL, default_cs, color_params, 1);
+			fz_try(ctx)
+				fz_store_item(ctx, key, converted, fz_pixmap_size(ctx, converted), &fz_convert_store_type);
+			fz_catch(ctx)
+			{
+				/* Caching is best effort. */
+				fz_report_error(ctx);
+				fz_ignore_error(ctx);
+			}
+		}
+	}
+	fz_always(ctx)
+		fz_drop_convert_key(ctx, key);
+	fz_catch(ctx)
+		fz_rethrow(ctx);
+
+	return converted;
+}
+#endif /* FZ_CONVERT_CACHE */
+
 static fz_pixmap *
 convert_pixmap_for_painting(fz_context *ctx, fz_pixmap *pixmap, fz_colorspace *model, fz_colorspace *src_cs, fz_pixmap *dest, fz_color_params color_params, fz_draw_device *dev, fz_overprint **eop)
 {
@@ -1790,7 +1992,11 @@ convert_pixmap_for_painting(fz_context *ctx, fz_pixmap *pixmap, fz_colorspace *m
 	}
 	else
 	{
+#ifdef FZ_CONVERT_CACHE
+		converted = convert_pixmap_cached(ctx, pixmap, model, dev->default_cs, color_params);
+#else
 		converted = fz_convert_pixmap(ctx, pixmap, model, NULL, dev->default_cs, color_params, 1);
+#endif
 		if (*eop)
 		{
 			if (fz_colorspace_type(ctx, model) != FZ_COLORSPACE_CMYK)
@@ -1858,8 +2064,23 @@ find_src_area_required(fz_matrix local_ctm, fz_image *image, fz_irect clip)
 	return src_area;
 }
 
+static void fz_draw_fill_image_impl(fz_context *ctx, fz_device *devp, fz_image *image,
+	fz_matrix in_ctm, float alpha, fz_color_params color_params);
+
 static void
 fz_draw_fill_image(fz_context *ctx, fz_device *devp, fz_image *image, fz_matrix in_ctm, float alpha, fz_color_params color_params)
+{
+#ifdef FZ_JPX_TIMING
+	FZ_DBG_T0;
+	fz_draw_fill_image_impl(ctx, devp, image, in_ctm, alpha, color_params);
+	FZ_DBG_ADD(fz_dbg_image_ms, fz_dbg_n_image);
+#else
+	fz_draw_fill_image_impl(ctx, devp, image, in_ctm, alpha, color_params);
+#endif
+}
+
+static void
+fz_draw_fill_image_impl(fz_context *ctx, fz_device *devp, fz_image *image, fz_matrix in_ctm, float alpha, fz_color_params color_params)
 {
 	fz_draw_device *dev = (fz_draw_device*)devp;
 	fz_matrix local_ctm = fz_concat(in_ctm, dev->transform);
@@ -1900,7 +2121,18 @@ fz_draw_fill_image(fz_context *ctx, fz_device *devp, fz_image *image, fz_matrix 
 	if (fz_is_empty_irect(src_area))
 		return;
 
+#ifdef FZ_JPX_TIMING
+	{
+		double dt0 = FZ_NOW_MS();
+		fz_warn(ctx, "fill img %dx%d src_area=%d,%d,%d,%d ctm=%.3f,%.3f",
+			image->w, image->h, src_area.x0, src_area.y0, src_area.x1, src_area.y1,
+			local_ctm.a, local_ctm.d);
+		pixmap = fz_get_pixmap_from_image(ctx, image, &src_area, &local_ctm, &dx, &dy);
+		fz_dbg_imgdecode_ms += (unsigned)((unsigned)(FZ_NOW_MS() - dt0));
+	}
+#else
 	pixmap = fz_get_pixmap_from_image(ctx, image, &src_area, &local_ctm, &dx, &dy);
+#endif
 	src_cs = fz_default_colorspace(ctx, dev->default_cs, pixmap->colorspace);
 
 	/* convert images with more components (cmyk->rgb) before scaling */
@@ -1909,6 +2141,9 @@ fz_draw_fill_image(fz_context *ctx, fz_device *devp, fz_image *image, fz_matrix 
 
 	fz_var(pixmap);
 
+#ifdef FZ_JPX_TIMING
+	double paint_t0 = FZ_NOW_MS();
+#endif
 	fz_try(ctx)
 	{
 		int conversion_required = (src_cs != model || fz_compare_separations(ctx, state->dest->seps, pixmap->seps));
@@ -1933,7 +2168,22 @@ fz_draw_fill_image(fz_context *ctx, fz_device *devp, fz_image *image, fz_matrix 
 		}
 
 		if (conversion_required && !after)
+		{
+#ifdef FZ_JPX_TIMING
+			/* Diagnostic: how often and how long the CMYK->RGB conversion
+			 * of a large image takes (banded rendering repeats it). */
+			double conv_t0 = FZ_NOW_MS();
+			int conv_w = pixmap->w, conv_h = pixmap->h;
+			int conv_src = pixmap->n;
+#endif
 			pixmap = convert_pixmap_for_painting(ctx, pixmap, model, src_cs, state->dest, color_params, dev, &eop);
+#ifdef FZ_JPX_TIMING
+			if ((size_t)conv_w * conv_h >= 65536)
+				fz_warn(ctx, "draw convert %dx%d n=%d->%d ms=%u", conv_w, conv_h,
+					conv_src, pixmap->n,
+					(unsigned)((unsigned)(FZ_NOW_MS() - conv_t0)));
+#endif
+		}
 
 		if (!(devp->hints & FZ_DONT_INTERPOLATE_IMAGES) && ctx->tuning->image_scale(ctx->tuning->image_scale_arg, dx, dy, pixmap->w, pixmap->h))
 		{
@@ -1969,6 +2219,9 @@ fz_draw_fill_image(fz_context *ctx, fz_device *devp, fz_image *image, fz_matrix 
 		}
 
 		fz_paint_image(ctx, state->dest, &state->scissor, state->shape, state->group_alpha, pixmap, local_ctm, alpha * 255, !(devp->hints & FZ_DONT_INTERPOLATE_IMAGES), eop);
+#ifdef FZ_JPX_TIMING
+		fz_dbg_imgpaint_ms += (unsigned)((unsigned)(FZ_NOW_MS() - paint_t0));
+#endif
 
 		if (state->blendmode & FZ_BLEND_KNOCKOUT && alpha != 1)
 			fz_knockout_end(ctx, dev);
@@ -2540,6 +2793,10 @@ fz_draw_begin_group(fz_context *ctx, fz_device *devp, fz_rect area, fz_colorspac
 static void
 fz_draw_end_group(fz_context *ctx, fz_device *devp)
 {
+#ifdef FZ_JPX_TIMING
+	double endg_t0 = FZ_NOW_MS();
+	unsigned endg_conv_ms = 0;
+#endif
 	fz_draw_device *dev = (fz_draw_device*)devp;
 	int blendmode;
 	int isolated;
@@ -2586,7 +2843,21 @@ fz_draw_end_group(fz_context *ctx, fz_device *devp)
 
 		if (state[0].dest->colorspace != state[1].dest->colorspace)
 		{
+#ifdef FZ_JPX_TIMING
+			double grp_t0 = FZ_NOW_MS();
+			int grp_w = state[1].dest->w, grp_h = state[1].dest->h, grp_n = state[1].dest->n;
+#endif
 			fz_pixmap *converted = fz_convert_pixmap(ctx, state[1].dest, state[0].dest->colorspace, NULL, dev->default_cs, color_params, 1);
+#ifdef FZ_JPX_TIMING
+			{
+				unsigned gms = (unsigned)((unsigned)(FZ_NOW_MS() - grp_t0));
+				fz_dbg_group_ms += gms;
+				endg_conv_ms += gms;
+				fz_dbg_n_group++;
+				fz_warn(ctx, "draw group convert %dx%d n=%d->%d ms=%u", grp_w, grp_h,
+					grp_n, converted->n, gms);
+			}
+#endif
 			fz_drop_pixmap(ctx, state[1].dest);
 			state[1].dest = converted;
 		}
@@ -2639,6 +2910,13 @@ fz_draw_end_group(fz_context *ctx, fz_device *devp)
 
 	if (state[0].blendmode & FZ_BLEND_KNOCKOUT)
 		fz_knockout_end(ctx, dev);
+
+#ifdef FZ_JPX_TIMING
+	{
+		unsigned gtot = (unsigned)((unsigned)(FZ_NOW_MS() - endg_t0));
+		fz_dbg_groupblend_ms += gtot > endg_conv_ms ? gtot - endg_conv_ms : 0;
+	}
+#endif
 }
 
 typedef struct
@@ -3138,6 +3416,31 @@ fz_draw_set_default_colorspaces(fz_context *ctx, fz_device *devp, fz_default_col
 static void
 fz_draw_close_device(fz_context *ctx, fz_device *devp)
 {
+#ifdef FZ_JPX_TIMING
+	{
+		unsigned total = fz_dbg_image_ms + fz_dbg_text_ms + fz_dbg_path_ms + fz_dbg_group_ms;
+		{
+			extern void fz_conv_counts_dump(fz_context *ctx);
+			fz_conv_counts_dump(ctx);
+		}
+		{
+			extern unsigned fz_glyph_stats_draws, fz_glyph_stats_hits;
+			extern double fz_glyph_stats_raster_ms;
+			fz_warn(ctx, "text glyphs=%u hits=%u raster_ms=%u",
+				fz_glyph_stats_draws, fz_glyph_stats_hits,
+				(unsigned)fz_glyph_stats_raster_ms);
+			fz_glyph_stats_draws = fz_glyph_stats_hits = 0;
+			fz_glyph_stats_raster_ms = 0.0;
+		}
+		fz_warn(ctx, "draw breakdown image=%u ms (decode=%u paint=%u) n=%u text=%u ms n=%u path=%u ms n=%u group=%u ms (blend=%u) n=%u sum=%u ms",
+			fz_dbg_image_ms, fz_dbg_imgdecode_ms, fz_dbg_imgpaint_ms, fz_dbg_n_image,
+			fz_dbg_text_ms, fz_dbg_n_text, fz_dbg_path_ms, fz_dbg_n_path,
+			fz_dbg_group_ms, fz_dbg_groupblend_ms, fz_dbg_n_group, total);
+		fz_dbg_image_ms = fz_dbg_text_ms = fz_dbg_path_ms = fz_dbg_group_ms = 0;
+		fz_dbg_imgdecode_ms = fz_dbg_imgpaint_ms = fz_dbg_groupblend_ms = 0;
+		fz_dbg_n_image = fz_dbg_n_text = fz_dbg_n_path = fz_dbg_n_group = 0;
+	}
+#endif
 	fz_draw_device *dev = (fz_draw_device*)devp;
 
 	/* pop and free the stacks */

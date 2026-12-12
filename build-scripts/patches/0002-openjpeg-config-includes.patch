@@ -1,0 +1,30 @@
+--- a/thirdparty/openjpeg/src/lib/openjp2/opj_includes.h
++++ b/thirdparty/openjpeg/src/lib/openjp2/opj_includes.h
+@@ -36,8 +36,13 @@
+ /*
+  * This must be included before any system headers,
+  * since they can react to macro defined there
++ *
++ * MuPDF (WinCE) build: opj_config_private.h is generated out of tree by
++ * build-scripts/openjpeg/gen-opj-config.sh and put on the include path,
++ * like the CMake build does with its build directory. The pre-generated
++ * copy shipped next to this file is used as a fallback (MuPDF's own make).
+  */
+-#include "opj_config_private.h"
++#include <opj_config_private.h>
+ 
+ /*
+  ==========================================================
+--- a/thirdparty/openjpeg/src/lib/openjp2/cio.h
++++ b/thirdparty/openjpeg/src/lib/openjp2/cio.h
+@@ -49,7 +49,9 @@
+ /** @defgroup CIO CIO - byte input-output stream */
+ /*@{*/
+ 
+-#include "opj_config_private.h"
++/* MuPDF (WinCE) build: use the generated header from the include path
++ * (see build-scripts/openjpeg/ and 0003-openjpeg-generated-config-include.patch). */
++#include <opj_config_private.h>
+ 
+ /* ----------------------------------------------------------------------- */
+ 

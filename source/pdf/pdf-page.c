@@ -1089,6 +1089,10 @@ pdf_drop_page_imp(fz_context *ctx, fz_page *page_)
 	pdf_annot *annot;
 	pdf_link *link;
 
+	fz_drop_display_list(ctx, page->contents_dl);
+	page->contents_dl = NULL;
+	page->contents_dl_usage = 0;
+
 	link = (pdf_link *) page->links;
 	while (link)
 	{
@@ -1318,6 +1322,12 @@ void pdf_nuke_page(fz_context *ctx, pdf_page *page)
 
 void pdf_sync_page(fz_context *ctx, pdf_page *page)
 {
+	/* The page object may have been edited; the cached contents display
+	 * list is stale from now on. */
+	fz_drop_display_list(ctx, page->contents_dl);
+	page->contents_dl = NULL;
+	page->contents_dl_usage = 0;
+
 	pdf_sync_links(ctx, page);
 	pdf_sync_annots(ctx, page);
 }

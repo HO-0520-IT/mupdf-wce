@@ -1,0 +1,263 @@
+--- a/thirdparty/openjpeg/src/lib/openjp2/dwt.c
++++ b/thirdparty/openjpeg/src/lib/openjp2/dwt.c
+@@ -43,6 +43,24 @@
+ #define OPJ_SKIP_POISON
+ #include "opj_includes.h"
+ 
++/* -------------------------------------------------------------------------
++ * Fixed point 9/7 inverse DWT for ARMv4T.
++ *
++ * ARMv4T has no VFP, so OPJ_FLOAT32 arithmetic is compiled to __aeabi_fadd /
++ * __aeabi_fmul calls.  The 9/7 lifting (opj_v8dwt_decode) is the hottest part
++ * of an irreversible JPEG2000 decode on such CPUs.  When FZ_OPJ_DWT_FIXED is
++ * defined (MuPDF's CE build defines it; the guard also requires __arm__, or
++ * FZ_OPJ_DWT_FIXED_TEST for host verification) the 1-D lifting is done in
++ * Q8 integer arithmetic: each 1-D pass converts the working array once,
++ * runs five integer lifting steps, and converts back.  Non-ARM builds and
++ * builds without FZ_OPJ_DWT_FIXED keep the original float code.
++ * ------------------------------------------------------------------------- */
++#if defined(FZ_OPJ_DWT_FIXED) && (defined(__arm__) || defined(FZ_OPJ_DWT_FIXED_TEST))
++#define OPJ_DWT_FIXED 1
++#define OPJ_DWT_QSHIFT 8
++#define OPJ_DWT_QC(x) ((OPJ_INT32)((x) * 65536.0 + ((x) < 0 ? -0.5 : 0.5)))
++#endif
++
+ #ifdef __SSE__
+ #include <xmmintrin.h>
+ #endif
+@@ -3426,6 +3444,120 @@
+ 
+ #endif
+ 
++#ifdef OPJ_DWT_FIXED
++/* Fixed point versions of the v8 lifting steps.  Values are Q8, the
++ * constants are Q16 so that a 32x32->64 product shifted by 16 keeps the
++ * Q8 scale. */
++static void opj_v8dwt_decode_step1_fixed(opj_v8_t* w,
++        OPJ_UINT32 start,
++        OPJ_UINT32 end,
++        OPJ_INT32 c)
++{
++    OPJ_INT32* OPJ_RESTRICT fw = (OPJ_INT32*) w;
++    OPJ_UINT32 i;
++    for (i = start; i < end; ++i) {
++        OPJ_UINT32 base = i * 2 * 8;
++        fw[base + 0] = (OPJ_INT32)(((OPJ_INT64)fw[base + 0] * c) >> 16);
++        fw[base + 1] = (OPJ_INT32)(((OPJ_INT64)fw[base + 1] * c) >> 16);
++        fw[base + 2] = (OPJ_INT32)(((OPJ_INT64)fw[base + 2] * c) >> 16);
++        fw[base + 3] = (OPJ_INT32)(((OPJ_INT64)fw[base + 3] * c) >> 16);
++        fw[base + 4] = (OPJ_INT32)(((OPJ_INT64)fw[base + 4] * c) >> 16);
++        fw[base + 5] = (OPJ_INT32)(((OPJ_INT64)fw[base + 5] * c) >> 16);
++        fw[base + 6] = (OPJ_INT32)(((OPJ_INT64)fw[base + 6] * c) >> 16);
++        fw[base + 7] = (OPJ_INT32)(((OPJ_INT64)fw[base + 7] * c) >> 16);
++    }
++}
++
++/* Q16 multiply with a 32-bit fast path.  The 64-bit product is only needed
++ * when |x| is large; on ARMv4T a 64-bit multiply is an out-of-line library
++ * call, so keep the common (small) case in 32-bit arithmetic.  The results
++ * are bit-identical to ((OPJ_INT64)x * c) >> 16. */
++static inline OPJ_INT32 opj_q16_mul_fixed(OPJ_INT32 x, OPJ_INT32 c, OPJ_INT32 lim)
++{
++    if (x >= -lim && x <= lim)
++    {
++        OPJ_INT32 p = (OPJ_INT32)((OPJ_UINT32)x * (OPJ_UINT32)c);
++        return p >> 16;
++    }
++    return (OPJ_INT32)(((OPJ_INT64)x * c) >> 16);
++}
++
++#ifdef FZ_OPJ_DWT_ASM
++extern void opj_dwt_step2_fixed_arm(OPJ_INT32 *fl, OPJ_INT32 *fw,
++        OPJ_UINT32 start, OPJ_UINT32 end, OPJ_UINT32 m, OPJ_INT32 c);
++#endif
++
++static void opj_v8dwt_decode_step2_fixed_c(opj_v8_t* l, opj_v8_t* w,
++        OPJ_UINT32 start,
++        OPJ_UINT32 end,
++        OPJ_UINT32 m,
++        OPJ_INT32 c)
++{
++    OPJ_INT32* OPJ_RESTRICT fl = (OPJ_INT32*) l;
++    OPJ_INT32* OPJ_RESTRICT fw = (OPJ_INT32*) w;
++    OPJ_UINT32 i;
++    OPJ_UINT32 imax = opj_uint_min(end, m);
++    OPJ_INT32 lim = c ? (0x7FFFFFFF / (c < 0 ? -c : c)) : 0;
++    if (start > 0) {
++        fw += 2 * NB_ELTS_V8 * start;
++        fl = fw - 2 * NB_ELTS_V8;
++    }
++    for (i = start; i < imax; ++i) {
++        int k;
++        for (k = 0; k < NB_ELTS_V8; ++k) {
++            fw[k - 8] += opj_q16_mul_fixed(fl[k] + fw[k], c, lim);
++        }
++        fl = fw;
++        fw += 2 * NB_ELTS_V8;
++    }
++    if (m < end) {
++        int k;
++        c += c;
++        lim = c ? (0x7FFFFFFF / (c < 0 ? -c : c)) : 0;
++        for (k = 0; k < NB_ELTS_V8; ++k) {
++            fw[k - 8] += opj_q16_mul_fixed(fl[k], c, lim);
++        }
++    }
++}
++
++static void opj_v8dwt_decode_step2_fixed(opj_v8_t* l, opj_v8_t* w,
++        OPJ_UINT32 start,
++        OPJ_UINT32 end,
++        OPJ_UINT32 m,
++        OPJ_INT32 c)
++{
++#ifdef FZ_OPJ_DWT_ASM
++    /* ARMv4T lifting loop (opj_dwt_arm.S).  Declared below the C version so
++     * the C fallback stays available for A/B and self tests. */
++    opj_dwt_step2_fixed_arm((OPJ_INT32*)l, (OPJ_INT32*)w, start, end, m, c);
++#else
++    opj_v8dwt_decode_step2_fixed_c(l, w, start, end, m, c);
++#endif
++}
++
++static void opj_v8dwt_to_fixed(opj_v8dwt_t* dwt)
++{
++    OPJ_UINT32 i, n = (OPJ_UINT32)(dwt->sn + dwt->dn + 2) * NB_ELTS_V8;
++    OPJ_FLOAT32* f = (OPJ_FLOAT32*) dwt->wavelet;
++    OPJ_INT32* q = (OPJ_INT32*) dwt->wavelet;
++    for (i = 0; i < n; ++i) {
++        OPJ_FLOAT32 v = f[i];
++        q[i] = (OPJ_INT32)(v * (1 << OPJ_DWT_QSHIFT) +
++                           (v < 0 ? -0.5f : 0.5f));
++    }
++}
++
++static void opj_v8dwt_from_fixed(opj_v8dwt_t* dwt)
++{
++    OPJ_UINT32 i, n = (OPJ_UINT32)(dwt->sn + dwt->dn + 2) * NB_ELTS_V8;
++    OPJ_FLOAT32* f = (OPJ_FLOAT32*) dwt->wavelet;
++    OPJ_INT32* q = (OPJ_INT32*) dwt->wavelet;
++    for (i = 0; i < n; ++i) {
++        f[i] = (OPJ_FLOAT32)q[i] * (1.0f / (1 << OPJ_DWT_QSHIFT));
++    }
++}
++#endif /* OPJ_DWT_FIXED */
++
+ /* <summary>                             */
+ /* Inverse 9-7 wavelet transform in 1-D. */
+ /* </summary>                            */
+@@ -3453,7 +3585,30 @@
+         a = 1;
+         b = 0;
+     }
+-#ifdef __SSE__
++#ifdef OPJ_DWT_FIXED
++    opj_v8dwt_to_fixed(dwt);
++    opj_v8dwt_decode_step1_fixed(dwt->wavelet + a, dwt->win_l_x0,
++                                 dwt->win_l_x1, OPJ_DWT_QC(opj_K));
++    opj_v8dwt_decode_step1_fixed(dwt->wavelet + b, dwt->win_h_x0,
++                                 dwt->win_h_x1, OPJ_DWT_QC(two_invK));
++    opj_v8dwt_decode_step2_fixed(dwt->wavelet + b, dwt->wavelet + a + 1,
++                                 dwt->win_l_x0, dwt->win_l_x1,
++                                 (OPJ_UINT32)opj_int_min(dwt->sn, dwt->dn - a),
++                                 OPJ_DWT_QC(-opj_dwt_delta));
++    opj_v8dwt_decode_step2_fixed(dwt->wavelet + a, dwt->wavelet + b + 1,
++                                 dwt->win_h_x0, dwt->win_h_x1,
++                                 (OPJ_UINT32)opj_int_min(dwt->dn, dwt->sn - b),
++                                 OPJ_DWT_QC(-opj_dwt_gamma));
++    opj_v8dwt_decode_step2_fixed(dwt->wavelet + b, dwt->wavelet + a + 1,
++                                 dwt->win_l_x0, dwt->win_l_x1,
++                                 (OPJ_UINT32)opj_int_min(dwt->sn, dwt->dn - a),
++                                 OPJ_DWT_QC(-opj_dwt_beta));
++    opj_v8dwt_decode_step2_fixed(dwt->wavelet + a, dwt->wavelet + b + 1,
++                                 dwt->win_h_x0, dwt->win_h_x1,
++                                 (OPJ_UINT32)opj_int_min(dwt->dn, dwt->sn - b),
++                                 OPJ_DWT_QC(-opj_dwt_alpha));
++    opj_v8dwt_from_fixed(dwt);
++#elif defined(__SSE__)
+     opj_v8dwt_decode_step1_sse(dwt->wavelet + a, dwt->win_l_x0, dwt->win_l_x1,
+                                _mm_set1_ps(opj_K));
+     opj_v8dwt_decode_step1_sse(dwt->wavelet + b, dwt->win_h_x0, dwt->win_h_x1,
+@@ -3609,11 +3764,46 @@
+ /* <summary>                             */
+ /* Inverse 9-7 wavelet transform in 2-D. */
+ /* </summary>                            */
++#ifdef FZ_OPJ_DWT_TIMING
++#ifdef _WIN32
++#include <windows.h>
++#define FZ_OPJ_WALL_MS() ((double)GetTickCount())
++#else
++#include <time.h>
++#define FZ_OPJ_WALL_MS() ((double)clock() * 1000.0 / CLOCKS_PER_SEC)
++#endif
++double fz_opj_dwt_ms = 0.0;
++unsigned long fz_opj_dwt_calls = 0;
++static double opj_dwt_now_ms(void)
++{
++    return FZ_OPJ_WALL_MS();
++}
++#endif
++
++static OPJ_BOOL opj_dwt_decode_tile_97_impl(opj_thread_pool_t* tp,
++        opj_tcd_tilecomp_t* OPJ_RESTRICT tilec,
++        OPJ_UINT32 numres);
++
+ static
+ OPJ_BOOL opj_dwt_decode_tile_97(opj_thread_pool_t* tp,
+                                 opj_tcd_tilecomp_t* OPJ_RESTRICT tilec,
+                                 OPJ_UINT32 numres)
+ {
++#ifdef FZ_OPJ_DWT_TIMING
++    double t0 = opj_dwt_now_ms();
++    OPJ_BOOL r = opj_dwt_decode_tile_97_impl(tp, tilec, numres);
++    fz_opj_dwt_ms += opj_dwt_now_ms() - t0;
++    fz_opj_dwt_calls++;
++    return r;
++#else
++    return opj_dwt_decode_tile_97_impl(tp, tilec, numres);
++#endif
++}
++
++static OPJ_BOOL opj_dwt_decode_tile_97_impl(opj_thread_pool_t* tp,
++        opj_tcd_tilecomp_t* OPJ_RESTRICT tilec,
++        OPJ_UINT32 numres)
++{
+     opj_v8dwt_t h;
+     opj_v8dwt_t v;
+ 
+@@ -3641,7 +3831,7 @@
+         /* FIXME event manager error callback */
+         return OPJ_FALSE;
+     }
+-    h.wavelet = (opj_v8_t*) opj_aligned_malloc(l_data_size * sizeof(opj_v8_t));
++    h.wavelet = (opj_v8_t*) opj_aligned_malloc((l_data_size + 2) * sizeof(opj_v8_t));
+     if (!h.wavelet) {
+         /* FIXME event manager error callback */
+         return OPJ_FALSE;
+@@ -3709,7 +3899,7 @@
+                     opj_aligned_free(h.wavelet);
+                     return OPJ_FALSE;
+                 }
+-                job->h.wavelet = (opj_v8_t*)opj_aligned_malloc(l_data_size * sizeof(opj_v8_t));
++                job->h.wavelet = (opj_v8_t*)opj_aligned_malloc((l_data_size + 2) * sizeof(opj_v8_t));
+                 if (!job->h.wavelet) {
+                     opj_thread_pool_wait_completion(tp, 0);
+                     opj_free(job);
+@@ -3788,7 +3978,7 @@
+                     opj_aligned_free(h.wavelet);
+                     return OPJ_FALSE;
+                 }
+-                job->v.wavelet = (opj_v8_t*)opj_aligned_malloc(l_data_size * sizeof(opj_v8_t));
++                job->v.wavelet = (opj_v8_t*)opj_aligned_malloc((l_data_size + 2) * sizeof(opj_v8_t));
+                 if (!job->v.wavelet) {
+                     opj_thread_pool_wait_completion(tp, 0);
+                     opj_free(job);
+@@ -3893,7 +4083,7 @@
+         opj_sparse_array_int32_free(sa);
+         return OPJ_FALSE;
+     }
+-    h.wavelet = (opj_v8_t*) opj_aligned_malloc(l_data_size * sizeof(opj_v8_t));
++    h.wavelet = (opj_v8_t*) opj_aligned_malloc((l_data_size + 2) * sizeof(opj_v8_t));
+     if (!h.wavelet) {
+         /* FIXME event manager error callback */
+         opj_sparse_array_int32_free(sa);

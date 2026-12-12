@@ -449,6 +449,22 @@ void fz_set_pixmap_image_tile(fz_context *ctx, fz_pixmap_image *cimg, fz_pixmap 
 	Exposed for PDF.
 */
 fz_pixmap *fz_load_jpx(fz_context *ctx, const unsigned char *data, size_t size, fz_colorspace *cs);
+/**
+	Load a JPX image with a requested pixel size hint.
+
+	w/h are the pixels actually needed for the current tile/zoom. The
+	decoder chooses the smallest downscale level that covers this size,
+	combined with its memory budget. 0,0 means no hint.
+*/
+fz_pixmap *fz_load_jpx_w(fz_context *ctx, const unsigned char *data, size_t size,
+	int w, int h, fz_colorspace *cs);
+
+/* As fz_load_jpx_w, but also reports how many resolution levels were
+   discarded by the decoder (*factor_used). The returned pixmap is that
+   much smaller than the image; the caller is responsible for treating it
+   as already subsampled. */
+fz_pixmap *fz_load_jpx_w2(fz_context *ctx, const unsigned char *data, size_t size,
+	int w, int h, fz_colorspace *cs, int *factor_used);
 
 /**
 	Exposed because compression and decompression need to share this.

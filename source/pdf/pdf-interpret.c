@@ -1523,7 +1523,13 @@ pdf_process_keyword(fz_context *ctx, pdf_processor *proc, pdf_csi *csi, fz_strea
 	}
 }
 
-static void
+#ifdef FZ_JPX_TIMING
+/* Time spent inside pdf_process_contents() for the current page run; read by
+ * pdf-run.c to separate interpretation from drawing. */
+double fz_interp_parse_ms = 0;
+#endif
+
+void
 pdf_process_stream(fz_context *ctx, pdf_processor *proc, pdf_csi *csi, fz_stream *stm)
 {
 	pdf_document *doc = csi->doc;

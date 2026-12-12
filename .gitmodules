@@ -1,6 +1,6 @@
 [submodule "thirdparty/jbig2dec"]
 	path = thirdparty/jbig2dec
-	url = ../jbig2dec.git
+	url = https://github.com/ArtifexSoftware/jbig2dec.git
 	shallow = true
 [submodule "thirdparty/mujs"]
 	path = thirdparty/mujs
@@ -28,12 +28,12 @@
 	shallow = true
 [submodule "thirdparty/lcms2"]
 	path = thirdparty/lcms2
-	url = ../thirdparty-lcms2.git
+	url = https://github.com/ArtifexSoftware/thirdparty-lcms2.git
 	branch = artifex
 	shallow = true
 [submodule "thirdparty/openjpeg"]
 	path = thirdparty/openjpeg
-	url = ../thirdparty-openjpeg.git
+	url = https://github.com/ArtifexSoftware/thirdparty-openjpeg.git
 	branch = artifex
 	shallow = true
 [submodule "thirdparty/zlib"]

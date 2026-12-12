@@ -1,0 +1,115 @@
+--- /dev/null
++++ b/thirdparty/openjpeg/src/lib/openjp2/opj_dwt_arm.S
+@@ -0,0 +1,112 @@
++/* ARMv4T assembly for the lifting step 2 of the 9/7 inverse DWT.
++ *
++ * void opj_dwt_step2_fixed_arm(OPJ_INT32 *fl, OPJ_INT32 *fw,
++ *                              OPJ_UINT32 start, OPJ_UINT32 end,
++ *                              OPJ_UINT32 m, OPJ_INT32 c);
++ *
++ * Mirrors opj_v8dwt_decode_step2_fixed() in dwt.c:
++ *
++ *   imax = min(end, m);
++ *   if (start) { fw += 16*start; fl = fw - 16; }
++ *   for (i = start; i < imax; i++) {
++ *       for (k = 0; k < 8; k++)
++ *           fw[k-8] += (OPJ_INT32)(((OPJ_INT64)(fl[k] + fw[k]) * c) >> 16);
++ *       fl = fw; fw += 16;
++ *   }
++ *   if (m < end) {
++ *       c += c;
++ *       for (k = 0; k < 8; k++)
++ *           fw[k-8] += (OPJ_INT32)(((OPJ_INT64)fl[k] * c) >> 16);
++ *   }
++ *
++ * smull plus a 64-bit right shift reproduces the C value exactly in both of
++ * its paths: opj_q16_mul_fixed() only takes the 32-bit shortcut when the
++ * product cannot overflow, and the two agree there.
++ *
++ * Enabled only with FZ_OPJ_DWT_ASM; the C implementation stays the default.
++ */
++
++    .text
++    .arch armv4t
++    .arm
++
++    .global opj_dwt_step2_fixed_arm
++    .align  2
++opj_dwt_step2_fixed_arm:
++    stmfd   sp!, {r4-r7, lr}
++    sub     sp, sp, #8
++    str     r3, [sp, #0]            /* save end */
++    /* After stmfd (5 words = 20) and sub sp,#8 the incoming stack arguments
++     * are at [sp+28] (m) and [sp+32] (c). */
++    ldr     r12, [sp, #32]          /* c */
++    ldr     r14, [sp, #28]          /* m */
++
++    cmp     r14, r3
++    movlo   r3, r14                 /* imax = min(end, m) */
++
++    cmp     r2, #0
++    beq     1f
++    add     r1, r1, r2, lsl #6      /* fw += 16*start (16 words = 64 bytes) */
++    sub     r0, r1, #64             /* fl = fw - 16 words */
++1:
++    cmp     r2, r3
++    bhs     3f
++
++    /* One iteration.  r4 = fl[k] + fw[k], r5 = scratch, r6:r7 = product. */
++    .macro  LIFT off
++    ldr     r4, [r0, #(\off)]
++    ldr     r5, [r1, #(\off)]
++    add     r4, r4, r5
++    smull   r6, r7, r4, r12
++    mov     r6, r6, lsr #16
++    orr     r6, r6, r7, lsl #16
++    ldr     r5, [r1, #((\off) - 32)]
++    add     r5, r5, r6
++    str     r5, [r1, #((\off) - 32)]
++    .endm
++
++2:
++    LIFT    0
++    LIFT    4
++    LIFT    8
++    LIFT    12
++    LIFT    16
++    LIFT    20
++    LIFT    24
++    LIFT    28
++
++    mov     r0, r1                  /* fl = fw */
++    add     r1, r1, #64             /* fw += 16 words */
++    add     r2, r2, #1
++    cmp     r2, r3
++    blo     2b
++
++3:  /* if (m < end) */
++    ldr     r14, [sp, #28]          /* m */
++    ldr     r3, [sp, #0]            /* end */
++    cmp     r14, r3
++    bhs     5f
++    add     r12, r12, r12           /* c += c */
++
++    .macro  LIFT2 off
++    ldr     r4, [r0, #(\off)]
++    smull   r6, r7, r4, r12
++    mov     r6, r6, lsr #16
++    orr     r6, r6, r7, lsl #16
++    ldr     r5, [r1, #((\off) - 32)]
++    add     r5, r5, r6
++    str     r5, [r1, #((\off) - 32)]
++    .endm
++
++    LIFT2   0
++    LIFT2   4
++    LIFT2   8
++    LIFT2   12
++    LIFT2   16
++    LIFT2   20
++    LIFT2   24
++    LIFT2   28
++
++5:
++    add     sp, sp, #8
++    ldmfd   sp!, {r4-r7, pc}

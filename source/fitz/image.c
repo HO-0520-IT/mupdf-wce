@@ -21,6 +21,9 @@
 // CA 94129, USA, for further information.
 
 #include "mupdf/fitz.h"
+#ifdef FZ_JPX_TIMING
+#include "fz-timing.h"
+#endif
 
 #include "context-imp.h"
 #include "image-imp.h"
@@ -840,7 +843,44 @@ compressed_image_get_pixmap(fz_context *ctx, fz_image *image_, fz_irect *subarea
 		tile = fz_load_jxr(ctx, image->buffer->buffer->data, image->buffer->buffer->len);
 		break;
 	case FZ_IMAGE_JPX:
-		tile = fz_load_jpx(ctx, image->buffer->buffer->data, image->buffer->buffer->len, image->super.colorspace);
+		{
+			/* w,h are the tile/output size (possibly a band), not the
+			 * displayed image size. Derive the full image extent from the
+			 * subarea so every band chooses the same decode factor. */
+			int req_w = w;
+			int req_h = h;
+			if (subarea && subarea->x1 > subarea->x0 && subarea->y1 > subarea->y0 &&
+				image->super.w > 0 && image->super.h > 0)
+			{
+				req_w = (int)((double)w * image->super.w /
+					(subarea->x1 - subarea->x0) + 0.5);
+				req_h = (int)((double)h * image->super.h /
+					(subarea->y1 - subarea->y0) + 0.5);
+			}
+#ifdef FZ_JPX_SCALE_UP
+			/* Fallback: return a full size tile (no l2factor reporting). */
+			tile = fz_load_jpx_w(ctx, image->buffer->buffer->data,
+				image->buffer->buffer->len, req_w, req_h,
+				image->super.colorspace);
+#else
+			/* The decoder may have discarded resolution levels (memory
+			 * budget).  Report how many so that the caller does not
+			 * subsample again and the tile geometry stays consistent with
+			 * image->w/h. */
+			{
+				int used_factor = 0;
+				tile = fz_load_jpx_w2(ctx, image->buffer->buffer->data,
+					image->buffer->buffer->len, req_w, req_h,
+					image->super.colorspace, &used_factor);
+				if (l2factor && used_factor > 0)
+				{
+					*l2factor -= used_factor;
+					if (*l2factor < 0)
+						*l2factor = 0;
+				}
+			}
+#endif
+		}
 		if (image->super.use_colorkey)
 		{
 			size_t len;
@@ -1015,9 +1055,34 @@ fz_find_image_tile(fz_context *ctx, fz_image *image, fz_image_key *key, fz_matri
 	return NULL;
 }
 
+static fz_pixmap *fz_get_pixmap_from_image_impl(fz_context *ctx, fz_image *image, const fz_irect *subarea, fz_matrix *ctm, int *dw, int *dh);
+
 fz_pixmap *
 fz_get_pixmap_from_image(fz_context *ctx, fz_image *image, const fz_irect *subarea, fz_matrix *ctm, int *dw, int *dh)
 {
+#ifdef FZ_JPX_TIMING
+	double _t0 = FZ_NOW_MS();
+	fz_pixmap *r = fz_get_pixmap_from_image_impl(ctx, image, subarea, ctm, dw, dh);
+	fz_warn(ctx, "getpix %dx%d ms=%u tile=%dx%d sub=%d,%d,%d,%d ctm=%.3f",
+		image ? image->w : 0, image ? image->h : 0,
+		(unsigned)(FZ_NOW_MS() - _t0),
+		r ? r->w : 0, r ? r->h : 0,
+		subarea ? subarea->x0 : -1, subarea ? subarea->y0 : -1,
+		subarea ? subarea->x1 : -1, subarea ? subarea->y1 : -1,
+		ctm ? ctm->a : 0.0);
+	return r;
+#else
+	return fz_get_pixmap_from_image_impl(ctx, image, subarea, ctm, dw, dh);
+#endif
+}
+
+static fz_pixmap *
+fz_get_pixmap_from_image_impl(fz_context *ctx, fz_image *image, const fz_irect *subarea, fz_matrix *ctm, int *dw, int *dh)
+{
+#ifdef FZ_JPX_TIMING
+	double _img_t0 = 0, _img_t1;
+	unsigned _ms_decode = 0, _ms_sample = 0, _ms_store = 0, _ms_key = 0;
+#endif
 	fz_pixmap *tile = NULL;
 	int l2factor, l2factor_remaining;
 	fz_image_key key;
@@ -1076,6 +1141,10 @@ fz_get_pixmap_from_image(fz_context *ctx, fz_image *image, const fz_irect *subar
 	 * a fudge factor of +2 here to allow for the possibility of
 	 * expansion due to grid fitting. */
 	l2factor = 0;
+#ifdef FZ_JPX_FORCE_L2
+	if ((size_t)image->w * image->h >= 262144)
+		l2factor = FZ_JPX_FORCE_L2;
+#endif
 	if (ctx->tuning->image_rendering != FZ_IMAGE_RENDERING_QUALITY && w > 0 && h > 0)
 	{
 		while (image->w>>(l2factor+1) >= w+2 && image->h>>(l2factor+1) >= h+2 && l2factor < 6)
@@ -1093,7 +1162,17 @@ fz_get_pixmap_from_image(fz_context *ctx, fz_image *image, const fz_irect *subar
 
 	/* No subarea given, or no tile for subarea found; try entire image */
 	fz_compute_image_key(ctx, image, ctm, &key, NULL, l2factor, &w, &h, dw, dh);
+#ifdef FZ_JPX_TIMING
+	{
+		double _ft = FZ_NOW_MS();
+		tile = fz_find_image_tile(ctx, image, &key, ctm);
+		if (image->w * image->h >= 262144)
+			fz_warn(ctx, "store find %dx%d ms=%u hit=%d", image->w, image->h,
+				(unsigned)((unsigned)(FZ_NOW_MS() - _ft)), tile ? 1 : 0);
+	}
+#else
 	tile = fz_find_image_tile(ctx, image, &key, ctm);
+#endif
 	if (tile)
 		return tile;
 
@@ -1103,7 +1182,15 @@ fz_get_pixmap_from_image(fz_context *ctx, fz_image *image, const fz_irect *subar
 
 	/* We'll have to decode the image; request the correct amount of downscaling. */
 	l2factor_remaining = l2factor;
+#ifdef FZ_JPX_TIMING
+	_img_t0 = FZ_NOW_MS();
+#endif
 	tile = image->get_pixmap(ctx, image, &key.rect, w, h, &l2factor_remaining);
+#ifdef FZ_JPX_TIMING
+	_img_t1 = FZ_NOW_MS();
+	_ms_decode = (unsigned)(_img_t1 - _img_t0);
+	_img_t0 = _img_t1;
+#endif
 
 	/* Update the ctm to allow for subareas. */
 	update_ctm_for_subarea(ctm, &key.rect, image->w, image->h);
@@ -1113,7 +1200,16 @@ fz_get_pixmap_from_image(fz_context *ctx, fz_image *image, const fz_irect *subar
 	if (l2factor_remaining)
 	{
 		fz_try(ctx)
+		{
+#ifdef FZ_JPX_TIMING
+			double _ss = FZ_NOW_MS();
 			fz_subsample_pixmap(ctx, tile, l2factor_remaining);
+			fz_warn(ctx, "subsample %dx%d f=%d ms=%u", tile->w, tile->h, l2factor_remaining,
+				(unsigned)((unsigned)(FZ_NOW_MS() - _ss)));
+#else
+			fz_subsample_pixmap(ctx, tile, l2factor_remaining);
+#endif
+		}
 		fz_catch(ctx)
 		{
 			fz_drop_pixmap(ctx, tile);
@@ -1121,6 +1217,11 @@ fz_get_pixmap_from_image(fz_context *ctx, fz_image *image, const fz_irect *subar
 		}
 	}
 
+#ifdef FZ_JPX_TIMING
+	_img_t1 = FZ_NOW_MS();
+	_ms_sample = (unsigned)(_img_t1 - _img_t0);
+	_img_t0 = _img_t1;
+#endif
 	fz_try(ctx)
 	{
 		fz_pixmap *existing_tile;
@@ -1133,7 +1234,22 @@ fz_get_pixmap_from_image(fz_context *ctx, fz_image *image, const fz_irect *subar
 		keyp->l2factor = l2factor;
 		keyp->rect = key.rect;
 
-		existing_tile = fz_store_item(ctx, keyp, tile, fz_pixmap_size(ctx, tile), &fz_image_store_type);
+#ifdef FZ_NO_LARGE_IMAGE_STORE
+		if (fz_pixmap_size(ctx, tile) > (1u << 20))
+			existing_tile = NULL; /* experiment: keep big tiles out of the store */
+		else
+#endif
+		{
+#ifdef FZ_JPX_TIMING
+			double _st = FZ_NOW_MS();
+#endif
+			existing_tile = fz_store_item(ctx, keyp, tile, fz_pixmap_size(ctx, tile), &fz_image_store_type);
+#ifdef FZ_JPX_TIMING
+			fz_warn(ctx, "store put %dx%d %uKB ms=%u", tile->w, tile->h,
+				(unsigned)(fz_pixmap_size(ctx, tile) >> 10),
+				(unsigned)((unsigned)(FZ_NOW_MS() - _st)));
+#endif
+		}
 		if (existing_tile)
 		{
 			/* We already have a tile. This must have been produced by a
@@ -1155,6 +1271,14 @@ fz_get_pixmap_from_image(fz_context *ctx, fz_image *image, const fz_irect *subar
 		fz_report_error(ctx);
 	}
 
+#ifdef FZ_JPX_TIMING
+	_img_t1 = FZ_NOW_MS();
+	_ms_store = (unsigned)(_img_t1 - _img_t0);
+	if (image->w * image->h >= 65536)
+		fz_warn(ctx, "img %dx%d decode=%u subsample=%u store=%u tile=%dx%d l2=%d",
+			image->w, image->h, _ms_decode, _ms_sample, _ms_store,
+			tile ? tile->w : 0, tile ? tile->h : 0, l2factor);
+#endif
 	return tile;
 }
 
