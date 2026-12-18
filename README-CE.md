@@ -1,4 +1,4 @@
-# mupdf-ce
+# mupdf-wce
 
 MuPDF 1.28.6 fork with a Windows CE 6.0 / ARMv4I port.
 
