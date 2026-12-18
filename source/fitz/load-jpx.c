@@ -766,6 +766,28 @@ jpx_read_image(fz_context *ctx, fz_jpxd *state, const unsigned char *data, size_
 		fz_warn(ctx, "jpx t1 calls=%u us=%u mct calls=%u us=%u",
 			(unsigned)fz_opj_t1_calls, (unsigned)(fz_opj_t1_ms * 1000.0 + 0.5),
 			(unsigned)fz_opj_mct_calls, (unsigned)(fz_opj_mct_ms * 1000.0 + 0.5));
+		{
+			extern double fz_opj_t2_ms, fz_opj_dc_ms, fz_opj_dwt_conv_ms;
+			extern unsigned long fz_opj_t2_calls, fz_opj_dc_calls;
+			extern unsigned long fz_opj_dwt_conv_calls;
+			fz_warn(ctx, "jpx t2 calls=%u us=%u dc calls=%u us=%u",
+				(unsigned)fz_opj_t2_calls, (unsigned)(fz_opj_t2_ms * 1000.0 + 0.5),
+				(unsigned)fz_opj_dc_calls, (unsigned)(fz_opj_dc_ms * 1000.0 + 0.5));
+			fz_warn(ctx, "jpx dwtconv calls=%u us=%u",
+				(unsigned)fz_opj_dwt_conv_calls,
+				(unsigned)(fz_opj_dwt_conv_ms * 1000.0 + 0.5));
+			{
+				extern double fz_opj_j2kinit_ms;
+				extern unsigned long fz_opj_j2kinit_calls;
+				fz_warn(ctx, "jpx j2kinit calls=%u us=%u",
+					(unsigned)fz_opj_j2kinit_calls,
+					(unsigned)(fz_opj_j2kinit_ms * 1000.0 + 0.5));
+				fz_opj_j2kinit_ms = 0.0; fz_opj_j2kinit_calls = 0;
+			}
+			fz_opj_t2_ms = 0.0; fz_opj_t2_calls = 0;
+			fz_opj_dc_ms = 0.0; fz_opj_dc_calls = 0;
+			fz_opj_dwt_conv_ms = 0.0; fz_opj_dwt_conv_calls = 0;
+		}
 		fz_opj_t1_ms = 0.0; fz_opj_t1_calls = 0;
 		fz_opj_mct_ms = 0.0; fz_opj_mct_calls = 0;
 		fz_opj_dwt_ms = 0.0;
@@ -951,10 +973,21 @@ jpx_read_image(fz_context *ctx, fz_jpxd *state, const unsigned char *data, size_
 		copy_jpx_to_pixmap(ctx, img, jpx);
 #endif
 
+#ifdef FZ_JPX_TIMING
+		{
+			double _t = JPX_NOW_MS();
+			if (jpx->color_space == OPJ_CLRSPC_SYCC && n == 3 && a == 0)
+				jpx_ycc_to_rgb(ctx, img, 1, 1);
+			if (a)
+				fz_premultiply_pixmap(ctx, img);
+			fz_warn(ctx, "jpx ycc/premul ms=%u", (unsigned)(JPX_NOW_MS() - _t));
+		}
+#else
 		if (jpx->color_space == OPJ_CLRSPC_SYCC && n == 3 && a == 0)
 			jpx_ycc_to_rgb(ctx, img, 1, 1);
 		if (a)
 			fz_premultiply_pixmap(ctx, img);
+#endif
 
 #ifdef FZ_JPX_SCALE_UP
 		if (dec_w != w || dec_h != h)

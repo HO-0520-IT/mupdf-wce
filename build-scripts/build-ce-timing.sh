@@ -4,7 +4,7 @@
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-SRC=${MUPDF_SRC:-$ROOT/src/mupdf-1.28.6-source}
+SRC=${MUPDF_SRC:-$ROOT}
 OUT=${OUT:-$ROOT/build/ce}
 CC=${CC:-arm-mingw32ce-gcc}
 AR=${AR:-arm-mingw32ce-ar}
@@ -43,6 +43,19 @@ build_asm_timing_lib() {
   md5sum "$ROOT/lib/libmupdf_timing.a" "$ROOT/lib/libmupdf_asm_timing.a"
 }
 
+
+# --- openjpeg CE patches (idempotent; applied to the submodule tree) ---
+OPJ="$SRC/thirdparty/openjpeg"
+for p in "$ROOT"/build-scripts/patches/openjpeg/*.patch; do
+    [ -e "$p" ] || continue
+    if git -C "$OPJ" apply --check "$p" 2>/dev/null; then
+        git -C "$OPJ" apply "$p" && echo "applied openjpeg patch: $(basename "$p")"
+    elif patch -d "$OPJ" -p1 --dry-run -s < "$p" 2>/dev/null; then
+        patch -d "$OPJ" -p1 -s < "$p" && echo "applied openjpeg patch (patch): $(basename "$p")"
+    else
+        echo "openjpeg patch already applied or not applicable: $(basename "$p")"
+    fi
+done
 
 # --- feature configuration: a PDF viewer, nothing else ---
 DEFS="

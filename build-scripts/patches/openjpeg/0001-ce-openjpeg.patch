@@ -14,7 +14,7 @@ index 7caee30..1014bcb 100644
  /* ----------------------------------------------------------------------- */
  
 diff --git a/src/lib/openjp2/dwt.c b/src/lib/openjp2/dwt.c
-index 4c2c6a4..de166dc 100644
+index 4c2c6a4..9bfa5f6 100644
 --- a/src/lib/openjp2/dwt.c
 +++ b/src/lib/openjp2/dwt.c
 @@ -43,6 +43,24 @@
@@ -42,10 +42,35 @@ index 4c2c6a4..de166dc 100644
  #ifdef __SSE__
  #include <xmmintrin.h>
  #endif
-@@ -3426,6 +3444,126 @@ static void opj_v8dwt_decode_step2(opj_v8_t* l, opj_v8_t* w,
+@@ -3426,6 +3444,165 @@ static void opj_v8dwt_decode_step2(opj_v8_t* l, opj_v8_t* w,
  
  #endif
  
++#ifdef FZ_OPJ_DWT_TIMING
++#ifdef _WIN32
++#include <windows.h>
++static double opj_dwt_now_ms(void)
++{
++    LARGE_INTEGER freq, counter;
++    static LARGE_INTEGER cached_freq;
++    if (cached_freq.QuadPart == 0) {
++        if (!QueryPerformanceFrequency(&freq)) freq.QuadPart = -1;
++        cached_freq = freq;
++    }
++    if (cached_freq.QuadPart > 0 && QueryPerformanceCounter(&counter))
++        return (double)counter.QuadPart * 1000.0 / (double)cached_freq.QuadPart;
++    return (double)GetTickCount();
++}
++#else
++#include <time.h>
++static double opj_dwt_now_ms(void) { return (double)clock() * 1000.0 / CLOCKS_PER_SEC; }
++#endif
++double fz_opj_dwt_ms = 0.0;
++unsigned long fz_opj_dwt_calls = 0;
++double fz_opj_dwt_conv_ms = 0.0;
++unsigned long fz_opj_dwt_conv_calls = 0;
++#endif
++
 +#ifdef OPJ_DWT_FIXED
 +/* Fixed point versions of the v8 lifting steps.  Values are Q8, the
 + * constants are Q16 so that a 32x32->64 product shifted by 16 keeps the
@@ -148,11 +173,18 @@ index 4c2c6a4..de166dc 100644
 +    OPJ_UINT32 i, n = (OPJ_UINT32)(dwt->sn + dwt->dn + 2) * NB_ELTS_V8;
 +    OPJ_FLOAT32* f = (OPJ_FLOAT32*) dwt->wavelet;
 +    OPJ_INT32* q = (OPJ_INT32*) dwt->wavelet;
++#ifdef FZ_OPJ_DWT_TIMING
++    double _t = opj_dwt_now_ms();
++#endif
 +    for (i = 0; i < n; ++i) {
 +        OPJ_FLOAT32 v = f[i];
 +        q[i] = (OPJ_INT32)(v * (1 << OPJ_DWT_QSHIFT) +
 +                           (v < 0 ? -0.5f : 0.5f));
 +    }
++#ifdef FZ_OPJ_DWT_TIMING
++    fz_opj_dwt_conv_ms += opj_dwt_now_ms() - _t;
++    fz_opj_dwt_conv_calls++;
++#endif
 +}
 +
 +static void opj_v8dwt_from_fixed(opj_v8dwt_t* dwt)
@@ -160,16 +192,23 @@ index 4c2c6a4..de166dc 100644
 +    OPJ_UINT32 i, n = (OPJ_UINT32)(dwt->sn + dwt->dn + 2) * NB_ELTS_V8;
 +    OPJ_FLOAT32* f = (OPJ_FLOAT32*) dwt->wavelet;
 +    OPJ_INT32* q = (OPJ_INT32*) dwt->wavelet;
++#ifdef FZ_OPJ_DWT_TIMING
++    double _t = opj_dwt_now_ms();
++#endif
 +    for (i = 0; i < n; ++i) {
 +        f[i] = (OPJ_FLOAT32)q[i] * (1.0f / (1 << OPJ_DWT_QSHIFT));
 +    }
++#ifdef FZ_OPJ_DWT_TIMING
++    fz_opj_dwt_conv_ms += opj_dwt_now_ms() - _t;
++    fz_opj_dwt_conv_calls++;
++#endif
 +}
 +#endif /* OPJ_DWT_FIXED */
 +
  /* <summary>                             */
  /* Inverse 9-7 wavelet transform in 1-D. */
  /* </summary>                            */
-@@ -3453,7 +3591,30 @@ static void opj_v8dwt_decode(opj_v8dwt_t* OPJ_RESTRICT dwt)
+@@ -3453,7 +3630,30 @@ static void opj_v8dwt_decode(opj_v8dwt_t* OPJ_RESTRICT dwt)
          a = 1;
          b = 0;
      }
@@ -201,26 +240,10 @@ index 4c2c6a4..de166dc 100644
      opj_v8dwt_decode_step1_sse(dwt->wavelet + a, dwt->win_l_x0, dwt->win_l_x1,
                                 _mm_set1_ps(opj_K));
      opj_v8dwt_decode_step1_sse(dwt->wavelet + b, dwt->win_h_x0, dwt->win_h_x1,
-@@ -3609,10 +3770,45 @@ static void opj_dwt97_decode_v_func(void* user_data, opj_tls_t* tls)
+@@ -3609,10 +3809,29 @@ static void opj_dwt97_decode_v_func(void* user_data, opj_tls_t* tls)
  /* <summary>                             */
  /* Inverse 9-7 wavelet transform in 2-D. */
  /* </summary>                            */
-+#ifdef FZ_OPJ_DWT_TIMING
-+#ifdef _WIN32
-+#include <windows.h>
-+#define FZ_OPJ_WALL_MS() ((double)GetTickCount())
-+#else
-+#include <time.h>
-+#define FZ_OPJ_WALL_MS() ((double)clock() * 1000.0 / CLOCKS_PER_SEC)
-+#endif
-+double fz_opj_dwt_ms = 0.0;
-+unsigned long fz_opj_dwt_calls = 0;
-+static double opj_dwt_now_ms(void)
-+{
-+    return FZ_OPJ_WALL_MS();
-+}
-+#endif
-+
 +static OPJ_BOOL opj_dwt_decode_tile_97_impl(opj_thread_pool_t* tp,
 +        opj_tcd_tilecomp_t* OPJ_RESTRICT tilec,
 +        OPJ_UINT32 numres);
@@ -247,7 +270,7 @@ index 4c2c6a4..de166dc 100644
  {
      opj_v8dwt_t h;
      opj_v8dwt_t v;
-@@ -3641,7 +3837,7 @@ OPJ_BOOL opj_dwt_decode_tile_97(opj_thread_pool_t* tp,
+@@ -3641,7 +3860,7 @@ OPJ_BOOL opj_dwt_decode_tile_97(opj_thread_pool_t* tp,
          /* FIXME event manager error callback */
          return OPJ_FALSE;
      }
@@ -256,7 +279,7 @@ index 4c2c6a4..de166dc 100644
      if (!h.wavelet) {
          /* FIXME event manager error callback */
          return OPJ_FALSE;
-@@ -3709,7 +3905,7 @@ OPJ_BOOL opj_dwt_decode_tile_97(opj_thread_pool_t* tp,
+@@ -3709,7 +3928,7 @@ OPJ_BOOL opj_dwt_decode_tile_97(opj_thread_pool_t* tp,
                      opj_aligned_free(h.wavelet);
                      return OPJ_FALSE;
                  }
@@ -265,7 +288,7 @@ index 4c2c6a4..de166dc 100644
                  if (!job->h.wavelet) {
                      opj_thread_pool_wait_completion(tp, 0);
                      opj_free(job);
-@@ -3788,7 +3984,7 @@ OPJ_BOOL opj_dwt_decode_tile_97(opj_thread_pool_t* tp,
+@@ -3788,7 +4007,7 @@ OPJ_BOOL opj_dwt_decode_tile_97(opj_thread_pool_t* tp,
                      opj_aligned_free(h.wavelet);
                      return OPJ_FALSE;
                  }
@@ -274,7 +297,7 @@ index 4c2c6a4..de166dc 100644
                  if (!job->v.wavelet) {
                      opj_thread_pool_wait_completion(tp, 0);
                      opj_free(job);
-@@ -3893,7 +4089,7 @@ OPJ_BOOL opj_dwt_decode_partial_97(opj_tcd_tilecomp_t* OPJ_RESTRICT tilec,
+@@ -3893,7 +4112,7 @@ OPJ_BOOL opj_dwt_decode_partial_97(opj_tcd_tilecomp_t* OPJ_RESTRICT tilec,
          opj_sparse_array_int32_free(sa);
          return OPJ_FALSE;
      }
@@ -283,6 +306,64 @@ index 4c2c6a4..de166dc 100644
      if (!h.wavelet) {
          /* FIXME event manager error callback */
          opj_sparse_array_int32_free(sa);
+diff --git a/src/lib/openjp2/j2k.c b/src/lib/openjp2/j2k.c
+index ad76aca..1c3282f 100644
+--- a/src/lib/openjp2/j2k.c
++++ b/src/lib/openjp2/j2k.c
+@@ -43,6 +43,29 @@
+ 
+ #include "opj_includes.h"
+ 
++#ifdef FZ_OPJ_DWT_TIMING
++#ifdef _WIN32
++#include <windows.h>
++static double fz_opj_j2k_now_ms(void)
++{
++    LARGE_INTEGER freq, counter;
++    static LARGE_INTEGER cached_freq;
++    if (cached_freq.QuadPart == 0) {
++        if (!QueryPerformanceFrequency(&freq)) freq.QuadPart = -1;
++        cached_freq = freq;
++    }
++    if (cached_freq.QuadPart > 0 && QueryPerformanceCounter(&counter))
++        return (double)counter.QuadPart * 1000.0 / (double)cached_freq.QuadPart;
++    return (double)GetTickCount();
++}
++#else
++#include <time.h>
++static double fz_opj_j2k_now_ms(void) { return (double)clock() * 1000.0 / CLOCKS_PER_SEC; }
++#endif
++double fz_opj_j2kinit_ms = 0.0;
++unsigned long fz_opj_j2kinit_calls = 0;
++#endif
++
+ /** @defgroup J2K J2K - JPEG-2000 codestream reader/writer */
+ /*@{*/
+ 
+@@ -10080,10 +10103,19 @@ OPJ_BOOL opj_j2k_read_tile_header(opj_j2k_t * p_j2k,
+         return OPJ_FALSE;
+     }
+     /*FIXME ???*/
+-    if (! opj_tcd_init_decode_tile(p_j2k->m_tcd, p_j2k->m_current_tile_number,
+-                                   p_manager)) {
+-        opj_event_msg(p_manager, EVT_ERROR, "Cannot decode tile, memory error\n");
+-        return OPJ_FALSE;
++    {
++#ifdef FZ_OPJ_DWT_TIMING
++        double _t = fz_opj_j2k_now_ms();
++#endif
++        if (! opj_tcd_init_decode_tile(p_j2k->m_tcd, p_j2k->m_current_tile_number,
++                                       p_manager)) {
++            opj_event_msg(p_manager, EVT_ERROR, "Cannot decode tile, memory error\n");
++            return OPJ_FALSE;
++        }
++#ifdef FZ_OPJ_DWT_TIMING
++        fz_opj_j2kinit_ms += fz_opj_j2k_now_ms() - _t;
++        fz_opj_j2kinit_calls++;
++#endif
+     }
+ 
+     opj_event_msg(p_manager, EVT_INFO, "Header of tile %d / %d has been read.\n",
 diff --git a/src/lib/openjp2/opj_dwt_arm.S b/src/lib/openjp2/opj_dwt_arm.S
 new file mode 100644
 index 0000000..1d9591e
@@ -421,10 +502,10 @@ index 13613ce..f19308a 100644
  /*
   ==========================================================
 diff --git a/src/lib/openjp2/tcd.c b/src/lib/openjp2/tcd.c
-index 5d466fb..55884ef 100644
+index 5d466fb..20e06bf 100644
 --- a/src/lib/openjp2/tcd.c
 +++ b/src/lib/openjp2/tcd.c
-@@ -40,6 +40,29 @@
+@@ -40,6 +40,44 @@
   */
  
  #include "opj_includes.h"
@@ -432,10 +513,22 @@ index 5d466fb..55884ef 100644
 +#ifdef FZ_OPJ_DWT_TIMING
 +#ifdef _WIN32
 +#include <windows.h>
-+#define FZ_OPJ_WALL_MS() ((double)GetTickCount())
++static double fz_opj_now_ms(void)
++{
++    LARGE_INTEGER freq, counter;
++    static LARGE_INTEGER cached_freq;
++    if (cached_freq.QuadPart == 0) {
++        if (!QueryPerformanceFrequency(&freq)) freq.QuadPart = -1;
++        cached_freq = freq;
++    }
++    if (cached_freq.QuadPart > 0 && QueryPerformanceCounter(&counter)) {
++        return (double)counter.QuadPart * 1000.0 / (double)cached_freq.QuadPart;
++    }
++    return (double)GetTickCount();
++}
 +#else
 +#include <time.h>
-+#define FZ_OPJ_WALL_MS() ((double)clock() * 1000.0 / CLOCKS_PER_SEC)
++static double fz_opj_now_ms(void) { return (double)clock() * 1000.0 / CLOCKS_PER_SEC; }
 +#endif
 +double fz_opj_tcd_ms = 0.0;
 +unsigned long fz_opj_tcd_tiles = 0;
@@ -443,7 +536,10 @@ index 5d466fb..55884ef 100644
 +unsigned long fz_opj_t1_calls = 0;
 +double fz_opj_mct_ms = 0.0;
 +unsigned long fz_opj_mct_calls = 0;
-+static double fz_opj_now_ms(void) { return FZ_OPJ_WALL_MS(); }
++double fz_opj_t2_ms = 0.0;
++unsigned long fz_opj_t2_calls = 0;
++double fz_opj_dc_ms = 0.0;
++unsigned long fz_opj_dc_calls = 0;
 +#define FZ_OPJ_T0 double _t0 = fz_opj_now_ms()
 +#define FZ_OPJ_T1(ms, n) do { (ms) += fz_opj_now_ms() - _t0; (n)++; } while (0)
 +#else
@@ -454,7 +550,7 @@ index 5d466fb..55884ef 100644
  #include "opj_common.h"
  
  // #define DEBUG_RATE_ALLOC
-@@ -1542,6 +1565,19 @@ OPJ_BOOL opj_tcd_encode_tile(opj_tcd_t *p_tcd,
+@@ -1542,6 +1580,19 @@ OPJ_BOOL opj_tcd_encode_tile(opj_tcd_t *p_tcd,
      return OPJ_TRUE;
  }
  
@@ -474,7 +570,7 @@ index 5d466fb..55884ef 100644
  OPJ_BOOL opj_tcd_decode_tile(opj_tcd_t *p_tcd,
                               OPJ_UINT32 win_x0,
                               OPJ_UINT32 win_y0,
-@@ -1555,6 +1591,35 @@ OPJ_BOOL opj_tcd_decode_tile(opj_tcd_t *p_tcd,
+@@ -1555,6 +1606,35 @@ OPJ_BOOL opj_tcd_decode_tile(opj_tcd_t *p_tcd,
                               opj_codestream_index_t *p_cstr_index,
                               opj_event_mgr_t *p_manager
                              )
@@ -510,7 +606,55 @@ index 5d466fb..55884ef 100644
  {
      OPJ_UINT32 l_data_read;
      OPJ_UINT32 compno;
-@@ -2065,8 +2130,12 @@ static OPJ_BOOL opj_tcd_t1_decode(opj_tcd_t *p_tcd, opj_event_mgr_t *p_manager)
+@@ -1710,9 +1790,13 @@ OPJ_BOOL opj_tcd_decode_tile(opj_tcd_t *p_tcd,
+     /*--------------TIER2------------------*/
+     /* FIXME _ProfStart(PGROUP_T2); */
+     l_data_read = 0;
+-    if (! opj_tcd_t2_decode(p_tcd, p_src, &l_data_read, p_max_length, p_cstr_index,
+-                            p_manager)) {
+-        return OPJ_FALSE;
++    {
++        FZ_OPJ_T0;
++        if (! opj_tcd_t2_decode(p_tcd, p_src, &l_data_read, p_max_length, p_cstr_index,
++                                p_manager)) {
++            return OPJ_FALSE;
++        }
++        FZ_OPJ_T1(fz_opj_t2_ms, fz_opj_t2_calls);
+     }
+     /* FIXME _ProfStop(PGROUP_T2); */
+ 
+@@ -1778,16 +1862,24 @@ OPJ_BOOL opj_tcd_decode_tile(opj_tcd_t *p_tcd,
+ 
+     /*----------------MCT-------------------*/
+     /* FIXME _ProfStart(PGROUP_MCT); */
+-    if
+-    (! opj_tcd_mct_decode(p_tcd, p_manager)) {
+-        return OPJ_FALSE;
++    {
++        FZ_OPJ_T0;
++        if
++        (! opj_tcd_mct_decode(p_tcd, p_manager)) {
++            return OPJ_FALSE;
++        }
++        FZ_OPJ_T1(fz_opj_mct_ms, fz_opj_mct_calls);
+     }
+     /* FIXME _ProfStop(PGROUP_MCT); */
+ 
+     /* FIXME _ProfStart(PGROUP_DC_SHIFT); */
+-    if
+-    (! opj_tcd_dc_level_shift_decode(p_tcd)) {
+-        return OPJ_FALSE;
++    {
++        FZ_OPJ_T0;
++        if
++        (! opj_tcd_dc_level_shift_decode(p_tcd)) {
++            return OPJ_FALSE;
++        }
++        FZ_OPJ_T1(fz_opj_dc_ms, fz_opj_dc_calls);
+     }
+     /* FIXME _ProfStop(PGROUP_DC_SHIFT); */
+ 
+@@ -2065,8 +2157,12 @@ static OPJ_BOOL opj_tcd_t1_decode(opj_tcd_t *p_tcd, opj_event_mgr_t *p_manager)
              continue;
          }
  
@@ -525,19 +669,3 @@ index 5d466fb..55884ef 100644
          if (!ret) {
              break;
          }
-@@ -2227,6 +2296,7 @@ static OPJ_BOOL opj_tcd_mct_decode(opj_tcd_t *p_tcd, opj_event_mgr_t *p_manager)
-             opj_free(l_data);
-         } else {
-             if (l_tcp->tccps->qmfbid == 1) {
-+                FZ_OPJ_T0;
-                 if (p_tcd->whole_tile_decoding) {
-                     opj_mct_decode(l_tile->comps[0].data,
-                                    l_tile->comps[1].data,
-@@ -2238,6 +2308,7 @@ static OPJ_BOOL opj_tcd_mct_decode(opj_tcd_t *p_tcd, opj_event_mgr_t *p_manager)
-                                    l_tile->comps[2].data_win,
-                                    l_samples);
-                 }
-+                FZ_OPJ_T1(fz_opj_mct_ms, fz_opj_mct_calls);
-             } else {
-                 if (p_tcd->whole_tile_decoding) {
-                     opj_mct_decode_real((OPJ_FLOAT32*)l_tile->comps[0].data,
